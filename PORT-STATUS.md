@@ -2,9 +2,9 @@
 
 Implemented against `G-A-R-D-E-N/GardenRustTech` `main` at commit `b4b1d9aa8` (2026-12-31), read-only: no branch, PR or push was made to the Garden repository. All work is in this repo:
 
-- `rust/` — the 23 new and changed files at their exact repository paths.
-- `garden-diagnostics-port.patch` — `git diff` against `b4b1d9aa8`; applies with `git apply` from the root of a GardenRustTech checkout at that commit.
-- Notes for the repo's own `docs/code-notes/diagnostics.md` are included in the patch and in `rust/docs/code-notes/diagnostics.md`.
+- `port/rust/` — the 23 new and changed files at their exact repository paths.
+- `port/garden-diagnostics-port.patch` — `git diff` against `b4b1d9aa8`; applies with `git apply` from the root of a GardenRustTech checkout at that commit.
+- Notes for the repo's own `docs/code-notes/diagnostics.md` are included in the patch and in `port/rust/docs/code-notes/diagnostics.md`.
 
 Status: **written and parse-checked, not compiled or tested.** GardenBevy's rules forbid building on this machine (`AGENTS.md` §7: only the Linux build server builds). Every file passes `rustc --edition 2024 -Zunpretty=ast-tree` (syntax/AST only); no `cargo check`, clippy or test run has happened. Nothing was committed to GardenRustTech and no changelog line was added (that file requires a PR link).
 

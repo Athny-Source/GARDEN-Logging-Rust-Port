@@ -1,37 +1,52 @@
-# G.A.R.D.E.N Logging: Rust port prompt for GardenBevy
+# G.A.R.D.E.N Logging: Rust port for GardenBevy
 
-A self-contained prompt and improvement spec for porting the strongest parts of the Godot **Flight Recorder & Logging System** ([Athny-Source/GARDEN-Flight-Recorder-Logging-System](https://github.com/Athny-Source/GARDEN-Flight-Recorder-Logging-System)) into **GardenBevy** (`G-A-R-D-E-N/GardenRustTech`, Rust + Bevy 0.20.1), where diagnostics already live in `crates/watchdog/garden_diagnostics` and `crates/runtime/garden_debug`.
+The Godot **Flight Recorder & Logging System** ([Athny-Source/GARDEN-Flight-Recorder-Logging-System](https://github.com/Athny-Source/GARDEN-Flight-Recorder-Logging-System)) ported into **GardenBevy** (`G-A-R-D-E-N/GardenRustTech`, Rust + Bevy 0.20.1), whose diagnostics live in `crates/watchdog/garden_diagnostics` and `crates/runtime/garden_debug`.
 
-## Port status
+## Status
 
-All nine items are implemented in this repo against GardenRustTech `main` (`b4b1d9aa8`), written and parse-checked only (not built), and no branch or PR was made on the Garden repository: see [PORT-STATUS.md](PORT-STATUS.md) for the per-item table, decisions and manual test checklist, `rust/` for the files at their repository paths, and `garden-diagnostics-port.patch` to apply them to a GardenRustTech checkout.
+All nine items are implemented against GardenRustTech `main` (`b4b1d9aa8`): **written and parse-checked, not compiled or tested** (GardenBevy's rule is that only the Linux build server builds). No branch, commit or PR was made on the Garden repository. See [PORT-STATUS.md](PORT-STATUS.md) for the per-item table, decisions and manual test checklist.
 
-## How to use
+## Layout
 
-1. Give `PROMPT.md` (plus `IMPROVEMENTS.md`) to the chat that will write the Rust.
-2. That chat first returns a short proposal (where each piece lands, what it reuses, what it will not port) — approve it.
-3. It implements each piece as its own branch and PR under the repository's own rules (no code comments, notes in `docs/code-notes/diagnostics.md`, tests first, changelog line, PR template), then reports what was verified and what was not.
-4. Present the result (PR links + summary) to the project lead.
+| Path | Contents |
+| --- | --- |
+| `docs/PROMPT.md` | The original prompt for the implementing chat. |
+| `docs/IMPROVEMENTS.md` | Per-item behaviour, data, placement and acceptance checks. |
+| `port/rust/` | The 23 new and changed files at their exact GardenRustTech paths. |
+| `port/garden-diagnostics-port.patch` | `git diff` against `b4b1d9aa8`; `git apply` it from the root of a GardenRustTech checkout. |
+| `PORT-STATUS.md` | Status, decisions, verification and manual test checklist. |
 
-## Why these items
+To apply: `git checkout b4b1d9aa8 && git apply /path/to/garden-diagnostics-port.patch`, then run the checklist in `PORT-STATUS.md` on the build server.
 
-GardenBevy's diagnostics are already ahead of the Flight Recorder on crash handling, report upload, privacy consent, watchdog probes/repairs, GPU health and the structured event log. The gaps are the Flight Recorder's strengths:
+## What the port adds to GardenBevy
 
-| Flight Recorder feature | GardenBevy today | Proposed |
+GardenBevy's diagnostics were already ahead of the Flight Recorder on crash handling, report upload, privacy consent, watchdog probes/repairs, GPU health and the structured event log. The port fills the gaps that were the Flight Recorder's strengths:
+
+| Item | GardenBevy before | After the port |
 | --- | --- | --- |
-| Log dedup at the writer (5 s window, `suppressed_count`, hex/number normalisation) | EventLog rate-limits per category, but the text log dedups nothing — a single launch wrote ~7,000 lines of one repeated warning | 1 |
-| 60 s telemetry ring (1 Hz fps/frame time/VRAM/RAM/position/cell/NPC count), dumped on error/hitch/F10/freeze | Only raw-line rings (Journal 400, console 500, playtest 4000) and 10 s GPU samples | 2 |
-| `last_known_state.json` every 2 s, atomic with `.prev` fallback, `clean_exit` flag | `session-<pid>.json` presence token only | 3 |
-| `performance.jsonl` + end-of-session summary (1 % low, p99, 50/250/1000 ms hitch buckets, memory peaks) | Last 30 s `RecentFrames` for report text, hitch warnings, telemetry histograms — no history file | 4 |
-| Auto JPG every 20 s, event JPG on error/hitch with backoff, manual lossless PNG, each with state JSON | One capture when the bug report opens; a 15 s picture only for black-frame detection | 5 |
-| Input breadcrumb ring (keys/buttons only) attached to state dumps | None | 6 |
-| Session retention (5 sessions / 256 MB, prune oldest, keep current) | Event log keeps 10 sessions × 4×64 MB parts; no stated retention for logs/crashes/zips | 7 |
-| `schema_version` everywhere, `mods.json` with `plugins.txt` hash + list | Facts read the load order "once, names only" | 8 |
-| Opt-in TCP latency probe + `network.jsonl` | No dedicated probe | 9 |
+| 1. Log dedup | Text log deduplicated nothing — one launch wrote ~7,000 lines of a single repeated warning | Dedup on the file copy only: 5 s window, hex/number normalisation, one summary line with `suppressed_count`; `log-dedup.json` + `GARDEN_LOG_DEDUP`; ERROR flushes immediately; the 400-line ring keeps every line |
+| 2. 60 s telemetry ring | Only raw-line rings (Journal 400, console 500, playtest 4000) and 10 s GPU samples | 1 Hz × 60 entries (fps, frame ms, VRAM, RAM, position, cell, NPC count, ping) dumped to `logs/ring_dumps/` on new error, hitch > 50 ms, F10 and freeze |
+| 3. Last-breath marker | `session-<pid>.json` presence token only | `logs/state/last_known_state.json` every 2 s + `.prev` fallback; `frozen` on stall, `cleanExit` on exit; unclean marker attached (redacted) to the next crash zip |
+| 4. Performance log | Last 30 s `RecentFrames` only, no history | `logs/performance.jsonl` every 5 s + `logs/performance_summary.json` (avg, 1 % low, p99/worst, 50/250/1000 ms hitches, memory peaks, RAM/VRAM warning cooldowns) |
+| 5. Saved snapshots | One capture when the bug report opens; 15 s picture only for black-frame detection | Auto snapshot with 10→20→40 s backoff, event snapshot on new error or hitch > 50 ms (5 s spacing), F10 manual PNG (overridable key), deferred over 250 ms frames, 2560 px cap, JPEG 85, packed per run with paired state JSON |
+| 6. Input breadcrumbs | None | 32-entry keys/buttons-only ring, attached to snapshot state and the last-breath marker; never sees text |
+| 7. Session retention | Undefined for logs/crashes/zips | Newest 5 snapshot run folders (256 MB each), `crashes/*.zip` capped at 256 MB oldest-first, newest 100 ring dumps; crash records and dumps untouched |
+| 8. Schema + mods | Load order read "once, names only" | `schemaVersion: 1` on `Facts` and crash `Record`; `logs/mods.json` with plugin list and `plugins.txt` path/size/modified/lines |
+| 9. Latency probe | None | Off unless `GARDEN_LATENCY_TARGETS` or `network.json` names targets; 15 s cadence, 200 ms WARN with cooldown, `logs/network.jsonl`, latest ping into ring, performance, state and snapshots |
 
-Not to port (GardenBevy already has a richer version): native crash minidumps and crash-loop advice, bug-report form/upload/redaction/consent, telemetry spool, watchdog probe registry with leases/repairs/overlay/settings, GPU device-lost and renderer-failure handling, event-log categories/levels, per-stage/per-GPU-pass timing, console `diag`/`debug`.
+Everything stays local and consent-gated: `Crash Reports Only` enables the local files, `Crash Reports & Telemetry` additionally enables the ring, performance files and latency probe, `Off` writes nothing new.
 
-## Files
+## Where it differs from the Godot original
 
-- `PROMPT.md` — the prompt to paste into the implementing chat.
-- `IMPROVEMENTS.md` — per-item behaviour, data, placement and acceptance checks.
+- **No new dependencies, no `unsafe`, no code comments**; the code follows GardenBevy's `crates/watchdog/garden_diagnostics` layout and its writer-thread model.
+- **No 4K SubViewport trick** (Bevy has none): the frame is captured once and downscaled on the writer thread; the main thread never encodes or writes.
+- **No default network targets** — the Godot probe hits 1.1.1.1/8.8.8.8 by default; here it is opt-in.
+- **Error signal is non-draining** (`Journal::error_count`), so the existing watchdog keeps exclusive use of `take_errors()`.
+- **`mods.json` has no SHA-256**: the workspace has no hash crate and hand-rolled crypto is not acceptable; it records path, size, modified time and line count instead.
+- **`schemaVersion`** is added to `Facts` and the crash `Record` (GardenBevy has no `system_info.json`).
+- **Dedup tracked keys are capped** (256) so a noisy logger cannot grow memory.
+- **Left out**: `memory_static_mb` and snapshot `audio`/`assets` context (no cheap real source on the main thread), mid-session consent hot-reload.
+
+## Not ported (GardenBevy already does it better)
+
+Native crash minidumps and crash-loop advice, bug-report form/upload/redaction/consent, telemetry spool, watchdog probe registry with leases/repairs/overlay/settings, GPU device-lost and renderer-failure handling, event-log categories/levels, per-stage and per-GPU-pass timing, console `diag`/`debug`.
