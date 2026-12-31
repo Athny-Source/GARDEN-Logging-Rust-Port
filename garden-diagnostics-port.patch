@@ -1,0 +1,4501 @@
+diff --git a/crates/watchdog/garden_diagnostics/src/crash/mod.rs b/crates/watchdog/garden_diagnostics/src/crash/mod.rs
+index 67cf84f03..14b3f12b4 100644
+--- a/crates/watchdog/garden_diagnostics/src/crash/mod.rs
++++ b/crates/watchdog/garden_diagnostics/src/crash/mod.rs
+@@ -3,6 +3,7 @@ mod native;
+ mod panic;
+ mod previous;
+ mod record;
++pub(crate) mod state;
+ 
+ use std::path::Path;
+ use std::sync::{Arc, Mutex};
+diff --git a/crates/watchdog/garden_diagnostics/src/crash/previous.rs b/crates/watchdog/garden_diagnostics/src/crash/previous.rs
+index 7848c22b5..983ef10f0 100644
+--- a/crates/watchdog/garden_diagnostics/src/crash/previous.rs
++++ b/crates/watchdog/garden_diagnostics/src/crash/previous.rs
+@@ -172,6 +172,9 @@ pub(super) fn collect(
+         ("context.json".to_owned(), text(&json!(session))),
+         ("panics.json".to_owned(), text(&json!(records))),
+     ];
++    if let Some(last_state) = super::state::read(&folders.logs.join("state")).filter(|doc| !doc.clean_exit) {
++        entries.push(("last_known_state.json".to_owned(), text(&json!(last_state))));
++    }
+     let log = session.map(|record| record.log_file.clone()).filter(|log| log.is_file());
+     let pid = session.map(|record| record.pid).or(panic.map(|record| record.pid));
+     let events = pid.and_then(|pid| {
+diff --git a/crates/watchdog/garden_diagnostics/src/crash/record.rs b/crates/watchdog/garden_diagnostics/src/crash/record.rs
+index 1260ca37b..c5e1f01ee 100644
+--- a/crates/watchdog/garden_diagnostics/src/crash/record.rs
++++ b/crates/watchdog/garden_diagnostics/src/crash/record.rs
+@@ -11,9 +11,17 @@ use crate::files::{self, Folders};
+ use crate::hub::Hub;
+ use crate::{clock, report};
+ 
+-#[derive(Debug, Default, Serialize, Deserialize)]
++const SCHEMA_VERSION: u32 = 1;
++
++fn schema_version() -> u32 {
++    SCHEMA_VERSION
++}
++
++#[derive(Debug, Serialize, Deserialize)]
+ #[serde(default, rename_all = "camelCase")]
+ pub(crate) struct Record {
++    #[serde(default = "schema_version")]
++    pub(crate) schema_version: u32,
+     pub(crate) pid: u32,
+     pub(crate) started_utc: String,
+     pub(crate) updated_utc: String,
+@@ -24,6 +32,22 @@ pub(crate) struct Record {
+     pub(crate) facts: Facts,
+ }
+ 
++impl Default for Record {
++    fn default() -> Self {
++        Self {
++            schema_version: SCHEMA_VERSION,
++            pid: 0,
++            started_utc: String::new(),
++            updated_utc: String::new(),
++            version: String::new(),
++            commit: String::new(),
++            log_file: PathBuf::new(),
++            stalled: None,
++            facts: Facts::default(),
++        }
++    }
++}
++
+ fn path(folders: &Folders, pid: u32) -> PathBuf {
+     folders.crashes.join(format!("session-{pid}.json"))
+ }
+diff --git a/crates/watchdog/garden_diagnostics/src/crash/state.rs b/crates/watchdog/garden_diagnostics/src/crash/state.rs
+new file mode 100644
+index 000000000..046fccbc1
+--- /dev/null
++++ b/crates/watchdog/garden_diagnostics/src/crash/state.rs
+@@ -0,0 +1,275 @@
++use std::fs;
++use std::io;
++use std::path::Path;
++
++use bevy::log::warn;
++use serde::{Deserialize, Serialize};
++
++use crate::{clock, files};
++
++pub(crate) const SCHEMA_VERSION: u32 = 1;
++pub(crate) const FILE_NAME: &str = "last_known_state.json";
++pub(crate) const PREV_FILE_NAME: &str = "last_known_state.prev.json";
++
++#[derive(Debug, Clone, Default)]
++pub(crate) struct Values {
++    pub(crate) uptime_s: f64,
++    pub(crate) frame: u64,
++    pub(crate) fps: f32,
++    pub(crate) frame_ms: f32,
++    pub(crate) state: String,
++    pub(crate) cell: String,
++    pub(crate) position: Option<[f64; 3]>,
++    pub(crate) last_event: Option<String>,
++    pub(crate) last_input: Option<String>,
++    pub(crate) npc_count: Option<usize>,
++    pub(crate) ping_ms: Option<f32>,
++}
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++#[serde(default, rename_all = "camelCase")]
++pub(crate) struct Document {
++    pub(crate) schema_version: u32,
++    pub(crate) utc: String,
++    pub(crate) pid: u32,
++    pub(crate) version: String,
++    pub(crate) commit: String,
++    pub(crate) uptime_s: f64,
++    pub(crate) frame: u64,
++    pub(crate) fps: f32,
++    pub(crate) frame_ms: f32,
++    pub(crate) state: String,
++    pub(crate) cell: String,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(crate) position: Option<[f64; 3]>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(crate) last_event: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(crate) last_input: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(crate) npc_count: Option<usize>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(crate) ping_ms: Option<f32>,
++    pub(crate) frozen: bool,
++    pub(crate) clean_exit: bool,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(crate) freeze_dump: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(crate) ring_dump: Option<String>,
++}
++
++impl Default for Document {
++    fn default() -> Self {
++        Self {
++            schema_version: SCHEMA_VERSION,
++            utc: String::new(),
++            pid: 0,
++            version: String::new(),
++            commit: String::new(),
++            uptime_s: 0.0,
++            frame: 0,
++            fps: 0.0,
++            frame_ms: 0.0,
++            state: String::new(),
++            cell: String::new(),
++            position: None,
++            last_event: None,
++            last_input: None,
++            npc_count: None,
++            ping_ms: None,
++            frozen: false,
++            clean_exit: false,
++            freeze_dump: None,
++            ring_dump: None,
++        }
++    }
++}
++
++#[derive(Debug, Clone)]
++pub(crate) struct Marker {
++    version: String,
++    commit: String,
++    pid: u32,
++    pub(crate) values: Values,
++    frozen: bool,
++    clean_exit: bool,
++    freeze_dump: Option<String>,
++    ring_dump: Option<String>,
++}
++
++impl Marker {
++    pub(crate) fn new(version: &str, commit: &str) -> Self {
++        Self {
++            version: version.to_owned(),
++            commit: commit.to_owned(),
++            pid: std::process::id(),
++            values: Values::default(),
++            frozen: false,
++            clean_exit: false,
++            freeze_dump: None,
++            ring_dump: None,
++        }
++    }
++
++    pub(crate) fn update(&mut self, values: Values) {
++        self.values = values;
++    }
++
++    pub(crate) fn frozen(&mut self, frozen: bool) {
++        self.frozen = frozen;
++    }
++
++    pub(crate) fn clean_exit(&mut self, clean_exit: bool) {
++        self.clean_exit = clean_exit;
++    }
++
++    pub(crate) fn freeze_dump(&mut self, path: Option<String>) {
++        self.freeze_dump = path;
++    }
++
++    pub(crate) fn ring_dump(&mut self, path: Option<String>) {
++        self.ring_dump = path;
++    }
++
++    pub(crate) fn document(&self) -> Document {
++        Document {
++            schema_version: SCHEMA_VERSION,
++            utc: clock::now().iso(),
++            pid: self.pid,
++            version: self.version.clone(),
++            commit: self.commit.clone(),
++            uptime_s: self.values.uptime_s,
++            frame: self.values.frame,
++            fps: self.values.fps,
++            frame_ms: self.values.frame_ms,
++            state: self.values.state.clone(),
++            cell: self.values.cell.clone(),
++            position: self.values.position,
++            last_event: self.values.last_event.clone(),
++            last_input: self.values.last_input.clone(),
++            npc_count: self.values.npc_count,
++            ping_ms: self.values.ping_ms,
++            frozen: self.frozen,
++            clean_exit: self.clean_exit,
++            freeze_dump: self.freeze_dump.clone(),
++            ring_dump: self.ring_dump.clone(),
++        }
++    }
++
++    pub(crate) fn write(&mut self, dir: &Path, enabled: bool) {
++        if !enabled {
++            return;
++        }
++        let path = dir.join(FILE_NAME);
++        let prev = dir.join(PREV_FILE_NAME);
++        if let Err(error) = fs::copy(&path, &prev)
++            && error.kind() != io::ErrorKind::NotFound
++        {
++            warn!("previous last known state could not be copied: {error}");
++        }
++        let document = self.document();
++        if let Err(error) = files::write_json(&path, &document) {
++            warn!("last known state could not be written: {error}");
++        }
++    }
++}
++
++pub(crate) fn read(dir: &Path) -> Option<Document> {
++    for name in [FILE_NAME, PREV_FILE_NAME] {
++        let path = dir.join(name);
++        let bytes = match fs::read(&path) {
++            Ok(bytes) => bytes,
++            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
++            Err(error) => {
++                warn!("{} could not be read: {error}", path.display());
++                continue;
++            }
++        };
++        match serde_json::from_slice::<Document>(&bytes) {
++            Ok(document) => return Some(document),
++            Err(error) => warn!("{} is not valid JSON: {error}", path.display()),
++        }
++    }
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn synthetic_writes_marker_and_keeps_prev_on_second_write() {
++        let root = std::env::temp_dir().join(format!("synthetic_state_{}", files::unique()));
++        let mut marker = Marker::new("0.1.0", "synthetic-commit");
++        marker.update(Values {
++            uptime_s: 12.5,
++            frame: 100,
++            fps: 60.0,
++            frame_ms: 16.67,
++            state: "Playing".into(),
++            cell: "0,0".into(),
++            position: Some([1.0, 2.0, 3.0]),
++            last_event: Some("cell_loaded".into()),
++            last_input: Some("KeyW".into()),
++            npc_count: Some(4),
++            ping_ms: None,
++        });
++        marker.write(&root, true);
++
++        let first_path = root.join(FILE_NAME);
++        let prev_path = root.join(PREV_FILE_NAME);
++        assert!(first_path.is_file());
++        assert!(!prev_path.exists());
++
++        let first: serde_json::Value = serde_json::from_slice(&fs::read(&first_path).unwrap()).unwrap();
++        assert_eq!(first["schemaVersion"], 1);
++        assert_eq!(first["uptimeS"], 12.5);
++        assert_eq!(first["frame"], 100);
++        assert_eq!(first["cleanExit"], false);
++        assert_eq!(first["frozen"], false);
++        assert_eq!(first["lastEvent"], "cell_loaded");
++        assert_eq!(first["lastInput"], "KeyW");
++        assert_eq!(first["npcCount"], 4);
++        assert!(first.get("pingMs").is_none());
++        assert!(first.get("freezeDump").is_none());
++        assert!(first.get("ringDump").is_none());
++
++        marker.values.frame = 200;
++        marker.frozen(true);
++        marker.clean_exit(true);
++        marker.freeze_dump(Some("ring_dumps/freeze.json".into()));
++        marker.ring_dump(Some("ring_dumps/dump.json".into()));
++        marker.write(&root, true);
++
++        assert!(prev_path.is_file());
++        let prev: Document = serde_json::from_slice(&fs::read(&prev_path).unwrap()).unwrap();
++        let current: Document = serde_json::from_slice(&fs::read(&first_path).unwrap()).unwrap();
++        assert_eq!(prev.frame, 100);
++        assert!(!prev.clean_exit);
++        assert_eq!(current.frame, 200);
++        assert!(current.frozen);
++        assert!(current.clean_exit);
++        assert_eq!(current.freeze_dump.as_deref(), Some("ring_dumps/freeze.json"));
++        assert_eq!(current.ring_dump.as_deref(), Some("ring_dumps/dump.json"));
++
++        fs::remove_dir_all(&root).unwrap();
++    }
++
++    #[test]
++    fn synthetic_disabled_marker_writes_nothing_and_prev_survives_missing_primary() {
++        let root = std::env::temp_dir().join(format!("synthetic_state_prev_{}", files::unique()));
++        let mut marker = Marker::new("0.1.0", "synthetic-commit");
++        marker.write(&root, false);
++        assert!(!root.exists());
++
++        marker.values.frame = 10;
++        marker.write(&root, true);
++        marker.values.frame = 20;
++        marker.write(&root, true);
++        fs::remove_file(root.join(FILE_NAME)).unwrap();
++
++        let fallback = read(&root).unwrap();
++        assert_eq!(fallback.frame, 10);
++        fs::remove_dir_all(&root).unwrap();
++    }
++}
+diff --git a/crates/watchdog/garden_diagnostics/src/facts.rs b/crates/watchdog/garden_diagnostics/src/facts.rs
+index 1bad4430d..6a3c15d70 100644
+--- a/crates/watchdog/garden_diagnostics/src/facts.rs
++++ b/crates/watchdog/garden_diagnostics/src/facts.rs
+@@ -12,10 +12,17 @@ use crate::frame_rate::{self, RecentFrames};
+ use crate::hub::Hub;
+ 
+ const SAMPLE_EVERY: Duration = Duration::from_secs(1);
++const SCHEMA_VERSION: u32 = 1;
+ 
+-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
++fn schema_version() -> u32 {
++    SCHEMA_VERSION
++}
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
+ #[serde(default, rename_all = "camelCase")]
+ pub(crate) struct Facts {
++    #[serde(default = "schema_version")]
++    pub(crate) schema_version: u32,
+     pub(crate) position: Option<[f64; 3]>,
+     pub(crate) worldspace: String,
+     pub(crate) cell: String,
+@@ -35,6 +42,31 @@ pub(crate) struct Facts {
+     pub(crate) frame_rate: String,
+ }
+ 
++impl Default for Facts {
++    fn default() -> Self {
++        Self {
++            schema_version: SCHEMA_VERSION,
++            position: None,
++            worldspace: String::new(),
++            cell: String::new(),
++            quest: String::new(),
++            game_state: String::new(),
++            settings: None,
++            renderer: String::new(),
++            gpu: String::new(),
++            driver: String::new(),
++            os: String::new(),
++            cpu: String::new(),
++            ram_gb: 0,
++            pending: BTreeMap::new(),
++            stats: BTreeMap::new(),
++            load_order: Vec::new(),
++            native_failure: String::new(),
++            frame_rate: String::new(),
++        }
++    }
++}
++
+ impl Facts {
+     pub(crate) fn in_world(&self) -> bool {
+         self.position.is_some() && self.game_state != "MainMenu"
+diff --git a/crates/watchdog/garden_diagnostics/src/frame_rate.rs b/crates/watchdog/garden_diagnostics/src/frame_rate.rs
+index 396f803f8..f69530553 100644
+--- a/crates/watchdog/garden_diagnostics/src/frame_rate.rs
++++ b/crates/watchdog/garden_diagnostics/src/frame_rate.rs
+@@ -35,6 +35,18 @@ impl RecentFrames {
+     }
+ }
+ 
++pub(crate) fn is_playing(
++    clock: &Time<Virtual>,
++    state: Option<&State<GameState>>,
++    mode: Option<&State<PlayMode>>,
++    report: Option<&BugReportOpen>,
++) -> bool {
++    state.is_some_and(|state| *state.get() == GameState::Playing)
++        && !mode.is_some_and(|mode| matches!(mode.get(), PlayMode::Loading | PlayMode::Restoring))
++        && !report.is_some_and(|report| report.0)
++        && !clock.is_paused()
++}
++
+ pub(crate) fn record(
+     time: Res<Time<Real>>,
+     clock: Res<Time<Virtual>>,
+@@ -43,10 +55,7 @@ pub(crate) fn record(
+     report: Option<Res<BugReportOpen>>,
+     mut frames: ResMut<RecentFrames>,
+ ) {
+-    let playing = state.is_some_and(|state| *state.get() == GameState::Playing)
+-        && !mode.is_some_and(|mode| matches!(mode.get(), PlayMode::Loading | PlayMode::Restoring))
+-        && !report.is_some_and(|report| report.0)
+-        && !clock.is_paused();
++    let playing = is_playing(&clock, state.as_deref(), mode.as_deref(), report.as_deref());
+     let ms = time.delta_secs() * 1000.0;
+     if playing && frames.was_playing && ms > 0.0 {
+         frames.push(ms);
+diff --git a/crates/watchdog/garden_diagnostics/src/hub.rs b/crates/watchdog/garden_diagnostics/src/hub.rs
+index 7858b4eba..54ce3aa30 100644
+--- a/crates/watchdog/garden_diagnostics/src/hub.rs
++++ b/crates/watchdog/garden_diagnostics/src/hub.rs
+@@ -1,19 +1,20 @@
+-use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
++use std::time::Instant;
+ 
+ use bevy::log::warn;
+ use bevy::prelude::*;
+ use serde_json::Value;
+ 
+-use crate::crash::Found;
++use crate::crash::{Found, state};
+ use crate::facts::Facts;
+ use crate::files::Folders;
+ use crate::gpu::Gpu;
+ use crate::logging::Journal;
+ use crate::privacy::{Consent, Tier};
+ use crate::send;
+-use crate::telemetry::{Histogram, Tally};
+-use crate::watchdog::{Pulse, StepSizes};
++use crate::telemetry::{Histogram, Tally, latency, performance, ring};
++use crate::watchdog::{Part, Pulse, StepSizes};
+ 
+ #[derive(Debug, Clone)]
+ pub(crate) struct Privacy {
+@@ -21,6 +22,18 @@ pub(crate) struct Privacy {
+     pub(crate) saved: bool,
+ }
+ 
++#[derive(Debug, Default)]
++struct Live {
++    frame: u64,
++    fps: f32,
++    frame_ms: f32,
++    last_input: Option<String>,
++    npc_count: Option<usize>,
++    ring: ring::Ring,
++    pending_dumps: Vec<ring::DumpKind>,
++    last_ring_dump: Option<String>,
++}
++
+ #[derive(Clone, Resource)]
+ pub(crate) struct Hub {
+     pub(crate) folders: Arc<Folders>,
+@@ -36,6 +49,14 @@ pub(crate) struct Hub {
+     pub(crate) found: Found,
+     pub(crate) privacy: Arc<Mutex<Option<Privacy>>>,
+     pub(crate) interactive: bool,
++    pub(crate) local_enabled: bool,
++    pub(crate) telemetry_enabled: bool,
++    started: Instant,
++    clean_exit: Arc<AtomicBool>,
++    ram_mb: Arc<AtomicU64>,
++    live: Arc<Mutex<Live>>,
++    performance: Arc<Mutex<performance::PerformanceTracker>>,
++    pub(crate) latency: Option<Arc<latency::LatencyProbe>>,
+ }
+ 
+ impl Hub {
+@@ -54,6 +75,137 @@ impl Hub {
+             found: Arc::default(),
+             privacy: Arc::default(),
+             interactive,
++            local_enabled: false,
++            telemetry_enabled: false,
++            started: Instant::now(),
++            clean_exit: Arc::new(AtomicBool::new(true)),
++            ram_mb: Arc::new(AtomicU64::new(0)),
++            live: Arc::default(),
++            performance: Arc::new(Mutex::new(performance::PerformanceTracker::new())),
++            latency: None,
++        }
++    }
++
++    pub(crate) fn set_consent(&mut self, local_enabled: bool, telemetry_enabled: bool) {
++        self.local_enabled = local_enabled;
++        self.telemetry_enabled = telemetry_enabled;
++    }
++
++    pub(crate) fn set_latency(&mut self, probe: Option<Arc<latency::LatencyProbe>>) {
++        self.latency = probe;
++    }
++
++    pub(crate) fn mark_unclean(&self) {
++        self.clean_exit.store(false, Ordering::Relaxed);
++    }
++
++    pub(crate) fn is_clean_exit(&self) -> bool {
++        self.clean_exit.load(Ordering::Relaxed)
++    }
++
++    pub(crate) fn set_ram_mb(&self, mb: u64) {
++        self.ram_mb.store(mb, Ordering::Relaxed);
++    }
++
++    pub(crate) fn ram_mb(&self) -> Option<u64> {
++        let mb = self.ram_mb.load(Ordering::Relaxed);
++        (mb > 0).then_some(mb)
++    }
++
++    pub(crate) fn latency_latest(&self) -> Option<latency::Latest> {
++        self.latency.as_ref().map(|probe| probe.latest())
++    }
++
++    pub(crate) fn latency_stats(&self) -> Option<latency::Stats> {
++        self.latency.as_ref().map(|probe| probe.stats())
++    }
++
++    pub(crate) fn publish_frame(&self, frame: u64, fps: f32, frame_ms: f32) {
++        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
++        live.frame = frame;
++        live.fps = fps;
++        live.frame_ms = frame_ms;
++    }
++
++    pub(crate) fn publish_scene(&self, last_input: Option<String>, npc_count: Option<usize>) {
++        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
++        live.last_input = last_input;
++        live.npc_count = npc_count;
++    }
++
++    pub(crate) fn push_ring_sample(&self, sample: ring::Sample) {
++        self.live.lock().unwrap_or_else(PoisonError::into_inner).ring.push(sample);
++    }
++
++    pub(crate) fn request_ring_dump(&self, kind: ring::DumpKind) {
++        if !self.telemetry_enabled {
++            return;
++        }
++        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
++        if !live.pending_dumps.contains(&kind) {
++            live.pending_dumps.push(kind);
++        }
++    }
++
++    pub(crate) fn take_ring_dumps(&self, extra_event: bool) -> (Vec<ring::DumpKind>, Vec<ring::Sample>) {
++        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
++        let mut dumps = std::mem::take(&mut live.pending_dumps);
++        if extra_event && !dumps.contains(&ring::DumpKind::Event) {
++            dumps.push(ring::DumpKind::Event);
++        }
++        if dumps.is_empty() {
++            return (dumps, Vec::new());
++        }
++        (dumps, live.ring.snapshot())
++    }
++
++    pub(crate) fn ring_snapshot(&self) -> Vec<ring::Sample> {
++        self.live.lock().unwrap_or_else(PoisonError::into_inner).ring.snapshot()
++    }
++
++    pub(crate) fn set_last_ring_dump(&self, path: String) {
++        self.live.lock().unwrap_or_else(PoisonError::into_inner).last_ring_dump = Some(path);
++    }
++
++    pub(crate) fn last_ring_dump(&self) -> Option<String> {
++        self.live.lock().unwrap_or_else(PoisonError::into_inner).last_ring_dump.clone()
++    }
++
++    pub(crate) fn record_perf_frame(&self, frame_ms: f32) -> u64 {
++        let mut tracker = self.performance.lock().unwrap_or_else(PoisonError::into_inner);
++        tracker.record_frame(frame_ms);
++        tracker.frames_tracked()
++    }
++
++    pub(crate) fn take_perf_window(&self, context: performance::WindowContext) -> Option<performance::PerfSample> {
++        self.performance.lock().unwrap_or_else(PoisonError::into_inner).take_window(context)
++    }
++
++    pub(crate) fn performance_summary(&self, ping: Option<performance::PingSummary>) -> performance::Summary {
++        self.performance
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .summary(self.started.elapsed().as_secs_f64(), ping)
++    }
++
++    pub(crate) fn state_values(&self) -> state::Values {
++        let facts = self.facts();
++        let last_event = self.journal.as_ref().and_then(|journal| journal.tail(1).pop());
++        let ping_ms = self.latency_latest().and_then(|latest| latest.ms).map(|ms| ms as f32);
++        let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
++        let frame = if live.frame > 0 { live.frame } else { self.pulse.read(Part::Main).0 };
++        state::Values {
++            uptime_s: self.started.elapsed().as_secs_f64(),
++            frame,
++            fps: live.fps,
++            frame_ms: live.frame_ms,
++            state: facts.game_state,
++            cell: facts.cell,
++            position: facts.position,
++            last_event,
++            last_input: live.last_input.clone(),
++            npc_count: live.npc_count,
++            ping_ms,
+         }
+     }
+ 
+diff --git a/crates/watchdog/garden_diagnostics/src/input.rs b/crates/watchdog/garden_diagnostics/src/input.rs
+new file mode 100644
+index 000000000..ff3b01c5b
+--- /dev/null
++++ b/crates/watchdog/garden_diagnostics/src/input.rs
+@@ -0,0 +1,281 @@
++use std::collections::HashMap;
++use std::fmt::Debug;
++use std::sync::{Mutex, PoisonError};
++use std::time::Instant;
++
++use bevy::input::gamepad::{Gamepad, GamepadButton};
++use bevy::input::keyboard::KeyboardFocusLost;
++use bevy::prelude::*;
++use bevy::window::WindowFocused;
++use garden_state::{GameMenu, OpenMenus};
++use serde::{Deserialize, Serialize};
++
++use crate::clock;
++
++const CAPACITY: usize = 32;
++const MAX_PER_FRAME: usize = 6;
++const MAX_HELD_TRACKED: usize = 64;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub(crate) enum Kind {
++    Key,
++    Mouse,
++    Pad,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub(crate) struct Entry {
++    pub(crate) utc: String,
++    pub(crate) kind: Kind,
++    pub(crate) name: String,
++    pub(crate) down: bool,
++    pub(crate) held_ms: u32,
++}
++
++#[derive(Debug, Clone)]
++pub(crate) struct Ring {
++    slots: [Option<Entry>; CAPACITY],
++    next: usize,
++    len: usize,
++}
++
++impl Default for Ring {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl Ring {
++    pub(crate) fn new() -> Self {
++        Self { slots: std::array::from_fn(|_| None), next: 0, len: 0 }
++    }
++
++    pub(crate) fn push(&mut self, entry: Entry) {
++        self.slots[self.next] = Some(entry);
++        self.next = (self.next + 1) % CAPACITY;
++        if self.len < CAPACITY {
++            self.len += 1;
++        }
++    }
++
++    pub(crate) fn entries(&self) -> Vec<Entry> {
++        let start = (self.next + CAPACITY - self.len) % CAPACITY;
++        (0..self.len).filter_map(|offset| self.slots[(start + offset) % CAPACITY].clone()).collect()
++    }
++
++    pub(crate) fn clear(&mut self) {
++        for slot in &mut self.slots {
++            *slot = None;
++        }
++        self.next = 0;
++        self.len = 0;
++    }
++}
++
++#[derive(Resource, Default)]
++pub(crate) struct InputRing(pub(crate) Mutex<Ring>);
++
++#[derive(Default)]
++pub(crate) struct Held {
++    pressed: HashMap<(Kind, String), Instant>,
++    last_menus: Option<Vec<GameMenu>>,
++}
++
++struct Batch<'a> {
++    ring: &'a mut Ring,
++    held: &'a mut Held,
++    utc: &'a str,
++    now: Instant,
++    added: usize,
++}
++
++impl Batch<'_> {
++    fn push<T: Debug>(&mut self, kind: Kind, button: &T, down: bool) {
++        let name = format!("{button:?}");
++        let held_ms = if down {
++            if self.held.pressed.len() < MAX_HELD_TRACKED {
++                self.held.pressed.insert((kind, name.clone()), self.now);
++            }
++            0
++        } else {
++            self.held
++                .pressed
++                .remove(&(kind, name.clone()))
++                .map(|since| u32::try_from(self.now.saturating_duration_since(since).as_millis()).unwrap_or(u32::MAX))
++                .unwrap_or(0)
++        };
++        if self.added >= MAX_PER_FRAME {
++            return;
++        }
++        self.ring.push(Entry { utc: self.utc.to_owned(), kind, name, down, held_ms });
++        self.added += 1;
++    }
++}
++
++fn menu_focus_changed(menus: Option<&OpenMenus>, last: &mut Option<Vec<GameMenu>>) -> bool {
++    let Some(menus) = menus else {
++        return false;
++    };
++    let current: Vec<GameMenu> = menus.iter().collect();
++    let changed = last.as_ref().is_some_and(|previous| previous != &current);
++    *last = Some(current);
++    changed
++}
++
++#[allow(clippy::too_many_arguments, reason = "records keys, mouse, pad and focus transitions together")]
++pub(crate) fn record(
++    keys: Res<ButtonInput<KeyCode>>,
++    mouse: Res<ButtonInput<MouseButton>>,
++    pad: Option<Res<ButtonInput<GamepadButton>>>,
++    pads: Query<&Gamepad>,
++    mut focus: Option<MessageReader<WindowFocused>>,
++    mut keys_lost: Option<MessageReader<KeyboardFocusLost>>,
++    menus: Option<Res<OpenMenus>>,
++    mut held: Local<Held>,
++    mut ring: ResMut<InputRing>,
++) {
++    let blurred = focus.as_mut().is_some_and(|events| events.read().any(|event| !event.focused));
++    let dropped = keys_lost.as_mut().is_some_and(|events| events.read().count() > 0);
++    let menu_changed = menu_focus_changed(menus.as_deref(), &mut held.last_menus);
++    let mut guard = ring.0.lock().unwrap_or_else(PoisonError::into_inner);
++    if blurred || dropped || menu_changed {
++        guard.clear();
++        held.pressed.clear();
++        return;
++    }
++    let has_pad_resource = pad.as_ref().is_some_and(|input| {
++        input.get_just_pressed().next().is_some() || input.get_just_released().next().is_some()
++    });
++    let has_pad_entity = pads.iter().any(|gamepad| {
++        gamepad.get_just_pressed().next().is_some() || gamepad.get_just_released().next().is_some()
++    });
++    let has_activity = keys.get_just_pressed().next().is_some()
++        || keys.get_just_released().next().is_some()
++        || mouse.get_just_pressed().next().is_some()
++        || mouse.get_just_released().next().is_some()
++        || has_pad_resource
++        || has_pad_entity;
++    if !has_activity {
++        return;
++    }
++    let utc = clock::now().iso();
++    let mut batch = Batch { ring: &mut guard, held: &mut held, utc: &utc, now: Instant::now(), added: 0 };
++    for key in keys.get_just_pressed() {
++        batch.push(Kind::Key, key, true);
++    }
++    for key in keys.get_just_released() {
++        batch.push(Kind::Key, key, false);
++    }
++    for button in mouse.get_just_pressed() {
++        batch.push(Kind::Mouse, button, true);
++    }
++    for button in mouse.get_just_released() {
++        batch.push(Kind::Mouse, button, false);
++    }
++    if let Some(pad) = pad {
++        for button in pad.get_just_pressed() {
++            batch.push(Kind::Pad, button, true);
++        }
++        for button in pad.get_just_released() {
++            batch.push(Kind::Pad, button, false);
++        }
++    }
++    for gamepad in &pads {
++        for button in gamepad.get_just_pressed() {
++            batch.push(Kind::Pad, button, true);
++        }
++        for button in gamepad.get_just_released() {
++            batch.push(Kind::Pad, button, false);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn synthetic_entry(index: usize) -> Entry {
++        Entry {
++            utc: format!("2026-12-31T00:00:{:02}Z", index % 60),
++            kind: Kind::Key,
++            name: format!("Key{index}"),
++            down: true,
++            held_ms: 0,
++        }
++    }
++
++    #[test]
++    fn synthetic_ring_wraps_at_capacity() {
++        let mut ring = Ring::new();
++        for index in 0..40 {
++            ring.push(synthetic_entry(index));
++        }
++        let kept = ring.entries();
++        assert_eq!(kept.len(), CAPACITY);
++        assert_eq!(kept[0].name, "Key8");
++        assert_eq!(kept[CAPACITY - 1].name, "Key39");
++    }
++
++    #[test]
++    fn synthetic_entry_serialises_camel_case_and_kind_strings() {
++        for (kind, expected) in [(Kind::Key, "key"), (Kind::Mouse, "mouse"), (Kind::Pad, "pad")] {
++            let entry = Entry {
++                utc: "2026-12-31T00:00:00Z".into(),
++                kind,
++                name: "KeyW".into(),
++                down: false,
++                held_ms: 123,
++            };
++            let value = serde_json::to_value(&entry).unwrap();
++            assert_eq!(value["kind"], expected);
++            assert_eq!(value["name"], "KeyW");
++            assert_eq!(value["down"], false);
++            assert_eq!(value["heldMs"], 123);
++            assert!(value.get("held_ms").is_none());
++        }
++    }
++
++    #[test]
++    fn synthetic_clear_empties_ring() {
++        let mut ring = Ring::new();
++        ring.push(synthetic_entry(1));
++        ring.push(synthetic_entry(2));
++        ring.clear();
++        assert!(ring.entries().is_empty());
++    }
++
++    #[test]
++    fn synthetic_record_caps_per_frame_and_resets_on_focus_loss() {
++        let mut app = App::new();
++        app.init_resource::<ButtonInput<KeyCode>>()
++            .init_resource::<ButtonInput<MouseButton>>()
++            .init_resource::<ButtonInput<GamepadButton>>()
++            .init_resource::<InputRing>()
++            .add_message::<WindowFocused>()
++            .add_systems(Update, record);
++        {
++            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
++            for code in [
++                KeyCode::KeyA,
++                KeyCode::KeyB,
++                KeyCode::KeyC,
++                KeyCode::KeyD,
++                KeyCode::KeyE,
++                KeyCode::KeyF,
++                KeyCode::KeyG,
++                KeyCode::KeyH,
++            ] {
++                keys.press(code);
++            }
++        }
++        app.update();
++        let count = app.world().resource::<InputRing>().0.lock().unwrap().entries().len();
++        assert_eq!(count, MAX_PER_FRAME);
++
++        app.world_mut().write_message(WindowFocused { window: Entity::PLACEHOLDER, focused: false });
++        app.update();
++        assert!(app.world().resource::<InputRing>().0.lock().unwrap().entries().is_empty());
++    }
++}
+diff --git a/crates/watchdog/garden_diagnostics/src/lib.rs b/crates/watchdog/garden_diagnostics/src/lib.rs
+index ae1d5914b..059b9fa52 100644
+--- a/crates/watchdog/garden_diagnostics/src/lib.rs
++++ b/crates/watchdog/garden_diagnostics/src/lib.rs
+@@ -5,9 +5,12 @@ mod files;
+ mod frame_rate;
+ mod gpu;
+ mod hub;
++mod input;
+ mod logging;
++mod mods;
+ mod privacy;
+ mod report;
++mod retention;
+ mod screens;
+ mod send;
+ mod session;
+@@ -37,13 +40,16 @@ pub struct DiagnosticsPlugin {
+ 
+ impl Plugin for DiagnosticsPlugin {
+     fn build(&self, app: &mut App) {
+-        app.insert_resource(self.hub.clone()).add_plugins((
+-            facts::FactsPlugin,
+-            events::EventsPlugin,
+-            watchdog::WatchdogPlugin,
+-            gpu::GpuPlugin,
+-            telemetry::TelemetryPlugin,
+-            screens::ScreensPlugin,
+-        ));
++        app.insert_resource(self.hub.clone())
++            .init_resource::<input::InputRing>()
++            .add_systems(Update, input::record)
++            .add_plugins((
++                facts::FactsPlugin,
++                events::EventsPlugin,
++                watchdog::WatchdogPlugin,
++                gpu::GpuPlugin,
++                telemetry::TelemetryPlugin,
++                screens::ScreensPlugin,
++            ));
+     }
+ }
+diff --git a/crates/watchdog/garden_diagnostics/src/logging/dedup.rs b/crates/watchdog/garden_diagnostics/src/logging/dedup.rs
+new file mode 100644
+index 000000000..3cbb24c3c
+--- /dev/null
++++ b/crates/watchdog/garden_diagnostics/src/logging/dedup.rs
+@@ -0,0 +1,429 @@
++use std::collections::HashMap;
++use std::fs;
++use std::io;
++use std::path::Path;
++use std::time::Duration;
++
++use bevy::log::tracing::Level;
++use bevy::log::warn;
++use serde::Deserialize;
++
++pub(crate) const DEFAULT_WINDOW: Duration = Duration::from_secs(5);
++
++const ENVIRONMENT: &str = "GARDEN_LOG_DEDUP";
++const MAX_KEYS: usize = 256;
++const SAMPLE_LIMIT: usize = 200;
++
++#[derive(Debug, Default, Deserialize)]
++#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
++struct FileChoice {
++    window_seconds: Option<u64>,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct DedupConfig {
++    pub(crate) window: Option<Duration>,
++}
++
++impl Default for DedupConfig {
++    fn default() -> Self {
++        Self { window: Some(DEFAULT_WINDOW) }
++    }
++}
++
++impl DedupConfig {
++    pub(crate) fn load(path: &Path) -> Self {
++        let override_value = std::env::var(ENVIRONMENT).ok();
++        Self::load_with_env(path, override_value.as_deref())
++    }
++
++    fn load_with_env(path: &Path, env_value: Option<&str>) -> Self {
++        let mut config = read_file_config(path);
++        if let Some(raw) = env_value
++            && let Some(window) = parse_env(raw)
++        {
++            config.window = window;
++        }
++        config
++    }
++}
++
++fn read_file_config(path: &Path) -> DedupConfig {
++    let bytes = match fs::read(path) {
++        Ok(bytes) => bytes,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return DedupConfig::default(),
++        Err(error) => {
++            warn!("log dedup config in {} could not be read: {error}", path.display());
++            return DedupConfig::default();
++        }
++    };
++    let choice = match serde_json::from_slice::<FileChoice>(&bytes) {
++        Ok(choice) => choice,
++        Err(error) => {
++            warn!("log dedup config in {} is not valid: {error}", path.display());
++            return DedupConfig::default();
++        }
++    };
++    match choice.window_seconds {
++        Some(0) => DedupConfig { window: None },
++        Some(seconds) => DedupConfig { window: Some(Duration::from_secs(seconds)) },
++        None => DedupConfig::default(),
++    }
++}
++
++fn parse_env(raw: &str) -> Option<Option<Duration>> {
++    let trimmed = raw.trim();
++    if trimmed.eq_ignore_ascii_case("off") {
++        return Some(None);
++    }
++    match trimmed.parse::<u64>() {
++        Ok(seconds) if seconds > 0 => Some(Some(Duration::from_secs(seconds))),
++        _ => {
++            warn!("{ENVIRONMENT} must be 'off' or a positive integer of seconds, not {raw:?}");
++            None
++        }
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum Decision {
++    Write(Option<String>),
++    Suppress,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++struct Key {
++    level: Level,
++    target: String,
++    normalised: String,
++}
++
++struct Entry {
++    started: Duration,
++    suppressed: u64,
++    sample: String,
++    sequence: u64,
++}
++
++pub(crate) struct Deduper {
++    window: Option<Duration>,
++    entries: HashMap<Key, Entry>,
++    next_sequence: u64,
++    max_keys: usize,
++}
++
++impl Deduper {
++    pub(crate) fn new(config: DedupConfig) -> Self {
++        Self { window: config.window, entries: HashMap::new(), next_sequence: 0, max_keys: MAX_KEYS }
++    }
++
++    pub(crate) fn decide(&mut self, level: Level, target: &str, message: &str, now: Duration) -> Decision {
++        let Some(window) = self.window else {
++            return Decision::Write(None);
++        };
++        let key = Key { level, target: target.to_owned(), normalised: normalise(message) };
++        if let Some(entry) = self.entries.get_mut(&key) {
++            if now.saturating_sub(entry.started) >= window {
++                let summary = (entry.suppressed > 0)
++                    .then(|| format_summary(level, target, &entry.sample, entry.suppressed, window));
++                self.next_sequence += 1;
++                entry.started = now;
++                entry.suppressed = 0;
++                entry.sample = clip_sample(message);
++                entry.sequence = self.next_sequence;
++                return Decision::Write(summary);
++            }
++            entry.suppressed += 1;
++            return Decision::Suppress;
++        }
++        if self.entries.len() >= self.max_keys
++            && let Some(oldest) =
++                self.entries.iter().min_by_key(|(_, entry)| entry.sequence).map(|(key, _)| key.clone())
++        {
++            self.entries.remove(&oldest);
++        }
++        self.next_sequence += 1;
++        self.entries.insert(
++            key,
++            Entry { started: now, suppressed: 0, sample: clip_sample(message), sequence: self.next_sequence },
++        );
++        Decision::Write(None)
++    }
++
++    pub(crate) fn flush_expired(&mut self, now: Duration) -> Vec<String> {
++        let Some(window) = self.window else {
++            return Vec::new();
++        };
++        let mut expired = Vec::new();
++        self.entries.retain(|key, entry| {
++            if now.saturating_sub(entry.started) >= window {
++                if entry.suppressed > 0 {
++                    expired.push((
++                        entry.sequence,
++                        format_summary(key.level, &key.target, &entry.sample, entry.suppressed, window),
++                    ));
++                }
++                false
++            } else {
++                true
++            }
++        });
++        expired.sort_by_key(|(sequence, _)| *sequence);
++        expired.into_iter().map(|(_, line)| line).collect()
++    }
++}
++
++pub(crate) fn normalise(message: &str) -> String {
++    let bytes = message.as_bytes();
++    let len = bytes.len();
++    let mut out = String::with_capacity(len);
++    let mut i = 0;
++    let mut pending_space = false;
++
++    while i < len {
++        let byte = bytes[i];
++        if byte.is_ascii_whitespace() {
++            pending_space = !out.is_empty();
++            i += 1;
++            continue;
++        }
++        if !byte.is_ascii() {
++            let Some(ch) = message[i..].chars().next() else {
++                break;
++            };
++            if ch.is_whitespace() {
++                pending_space = !out.is_empty();
++            } else {
++                if pending_space {
++                    out.push(' ');
++                    pending_space = false;
++                }
++                out.push(ch);
++            }
++            i += ch.len_utf8();
++            continue;
++        }
++        if pending_space {
++            out.push(' ');
++            pending_space = false;
++        }
++
++        let token_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
++        if token_start
++            && byte == b'0'
++            && i + 2 < len
++            && matches!(bytes[i + 1], b'x' | b'X')
++            && bytes[i + 2].is_ascii_hexdigit()
++        {
++            let mut end = i + 2;
++            while end < len && bytes[end].is_ascii_alphanumeric() {
++                end += 1;
++            }
++            if bytes[i + 2..end].iter().all(u8::is_ascii_hexdigit) {
++                out.push('#');
++                i = end;
++                continue;
++            }
++        }
++
++        if token_start && byte.is_ascii_hexdigit() {
++            let mut end = i;
++            while end < len && bytes[end].is_ascii_alphanumeric() {
++                end += 1;
++            }
++            let run = &bytes[i..end];
++            let all_hex = run.iter().all(u8::is_ascii_hexdigit);
++            let has_digit = run.iter().any(u8::is_ascii_digit);
++            let has_letter = run.iter().any(u8::is_ascii_alphabetic);
++            if all_hex && has_letter && ((run.len() >= 6 && has_digit) || run.len() >= 12) {
++                out.push('#');
++                i = end;
++                continue;
++            }
++        }
++
++        if byte.is_ascii_digit() {
++            let mut end = i + 1;
++            while end < len && bytes[end].is_ascii_digit() {
++                end += 1;
++            }
++            if end + 1 < len && bytes[end] == b'.' && bytes[end + 1].is_ascii_digit() {
++                end += 2;
++                while end < len && bytes[end].is_ascii_digit() {
++                    end += 1;
++                }
++            }
++            out.push('#');
++            i = end;
++            continue;
++        }
++
++        out.push(char::from(byte));
++        i += 1;
++    }
++
++    out
++}
++
++fn clip_sample(message: &str) -> String {
++    let cleaned = message.split_whitespace().collect::<Vec<_>>().join(" ");
++    if cleaned.len() <= SAMPLE_LIMIT {
++        return cleaned;
++    }
++    let mut end = SAMPLE_LIMIT;
++    while !cleaned.is_char_boundary(end) {
++        end -= 1;
++    }
++    format!("{}...", &cleaned[..end])
++}
++
++fn format_summary(level: Level, target: &str, sample: &str, count: u64, window: Duration) -> String {
++    let times = if count == 1 { "time" } else { "times" };
++    let seconds = window.as_secs();
++    format!("{level} {target}: {sample} (repeated {count} {times} in the last {seconds}s, suppressed_count={count})")
++}
++
++#[cfg(test)]
++mod tests {
++    use std::fs;
++    use std::time::Duration;
++
++    use bevy::log::tracing::Level;
++
++    use super::{DEFAULT_WINDOW, Decision, DedupConfig, Deduper, MAX_KEYS, normalise};
++    use crate::files;
++
++    #[test]
++    fn synthetic_volatile_numbers_and_hex_dedup_to_one_line() {
++        assert_eq!(normalise("Form 0x1a2b3c failed at frame 42 (dt=16.75ms)"), "Form # failed at frame # (dt=#ms)");
++        assert_eq!(normalise("00000A:script:created:35654a97c1734278"), "#:script:created:#");
++        assert_eq!(normalise("facade mesh 123456.78  missing"), "facade mesh # missing");
++
++        let mut deduper = Deduper::new(DedupConfig::default());
++        assert_eq!(
++            deduper.decide(Level::ERROR, "synthetic_mod", "Form 0x1a2b3c failed at 12.5ms", Duration::from_secs(0)),
++            Decision::Write(None)
++        );
++        assert_eq!(
++            deduper.decide(Level::ERROR, "synthetic_mod", "Form 0x9f8e7d failed at 99.1ms", Duration::from_secs(1)),
++            Decision::Suppress
++        );
++        assert_eq!(
++            deduper.decide(Level::ERROR, "synthetic_mod", "Form 0x000001 failed at 3.0ms", Duration::from_secs(4)),
++            Decision::Suppress
++        );
++    }
++
++    #[test]
++    fn synthetic_different_messages_and_levels_stay_separate() {
++        let mut deduper = Deduper::new(DedupConfig::default());
++        assert_eq!(
++            deduper.decide(Level::WARN, "synthetic_a", "texture missing foo.dds", Duration::from_secs(0)),
++            Decision::Write(None)
++        );
++        assert_eq!(
++            deduper.decide(Level::WARN, "synthetic_a", "mesh missing bar.nif", Duration::from_secs(1)),
++            Decision::Write(None)
++        );
++        assert_eq!(
++            deduper.decide(Level::ERROR, "synthetic_a", "texture missing foo.dds", Duration::from_secs(1)),
++            Decision::Write(None)
++        );
++        assert_eq!(
++            deduper.decide(Level::WARN, "synthetic_b", "texture missing foo.dds", Duration::from_secs(1)),
++            Decision::Write(None)
++        );
++    }
++
++    #[test]
++    fn synthetic_window_expiry_emits_summary_with_suppressed_count() {
++        let mut deduper = Deduper::new(DedupConfig { window: Some(Duration::from_secs(5)) });
++        assert_eq!(
++            deduper.decide(Level::ERROR, "synthetic_mod", "bad ref 0x10", Duration::from_secs(10)),
++            Decision::Write(None)
++        );
++        assert_eq!(
++            deduper.decide(Level::ERROR, "synthetic_mod", "bad ref 0x11", Duration::from_secs(11)),
++            Decision::Suppress
++        );
++        assert_eq!(
++            deduper.decide(Level::ERROR, "synthetic_mod", "bad ref 0x12", Duration::from_secs(12)),
++            Decision::Suppress
++        );
++        let after = deduper.decide(Level::ERROR, "synthetic_mod", "bad ref 0x13", Duration::from_secs(15));
++        let Decision::Write(Some(summary)) = after else {
++            panic!("expected summary after window expiry, got {after:?}");
++        };
++        assert!(summary.contains("ERROR"), "{summary}");
++        assert!(summary.contains("bad ref 0x10"), "{summary}");
++        assert!(summary.contains("suppressed_count=2"), "{summary}");
++        assert!(summary.contains("last 5s"), "{summary}");
++
++        assert_eq!(
++            deduper.decide(Level::ERROR, "synthetic_mod", "bad ref 0x14", Duration::from_secs(16)),
++            Decision::Suppress
++        );
++        let flushed = deduper.flush_expired(Duration::from_secs(21));
++        assert_eq!(flushed.len(), 1);
++        assert!(flushed[0].contains("suppressed_count=1"), "{}", flushed[0]);
++    }
++
++    #[test]
++    fn synthetic_tracked_keys_stay_bounded_and_drop_oldest() {
++        let mut deduper = Deduper::new(DedupConfig::default());
++        for index in 0..(MAX_KEYS + 40) {
++            let message = format!("synthetic_kind_{}", (b'a' + (index % 26) as u8) as char);
++            let target = format!("synthetic_target_{index}");
++            assert_eq!(
++                deduper.decide(Level::WARN, &target, &message, Duration::from_secs(0)),
++                Decision::Write(None)
++            );
++        }
++        assert_eq!(deduper.entries.len(), MAX_KEYS);
++        assert_eq!(
++            deduper.decide(Level::WARN, "synthetic_target_0", "synthetic_kind_a", Duration::from_secs(1)),
++            Decision::Write(None)
++        );
++        let newest = format!("synthetic_target_{}", MAX_KEYS + 39);
++        let newest_msg = format!("synthetic_kind_{}", (b'a' + ((MAX_KEYS + 39) % 26) as u8) as char);
++        assert_eq!(
++            deduper.decide(Level::WARN, &newest, &newest_msg, Duration::from_secs(1)),
++            Decision::Suppress
++        );
++    }
++
++    #[test]
++    fn synthetic_config_parses_file_and_applies_env_override() {
++        let dir = std::env::temp_dir().join(format!("synthetic_dedup_cfg_{}", files::unique()));
++        fs::create_dir_all(&dir).expect("synthetic dir");
++        let path = dir.join("log-dedup.json");
++
++        assert_eq!(DedupConfig::load_with_env(&path, None).window, Some(DEFAULT_WINDOW));
++
++        fs::write(&path, r#"{"windowSeconds": 12}"#).expect("synthetic config");
++        assert_eq!(DedupConfig::load_with_env(&path, None).window, Some(Duration::from_secs(12)));
++        assert_eq!(DedupConfig::load_with_env(&path, Some("off")).window, None);
++        assert_eq!(DedupConfig::load_with_env(&path, Some("OFF")).window, None);
++        assert_eq!(DedupConfig::load_with_env(&path, Some("3")).window, Some(Duration::from_secs(3)));
++        assert_eq!(DedupConfig::load_with_env(&path, Some("0")).window, Some(Duration::from_secs(12)));
++        assert_eq!(DedupConfig::load_with_env(&path, Some("synthetic_bad")).window, Some(Duration::from_secs(12)));
++
++        fs::write(&path, r#"{"windowSeconds": 0}"#).expect("synthetic disabled config");
++        assert_eq!(DedupConfig::load_with_env(&path, None).window, None);
++
++        fs::write(&path, b"{not json").expect("synthetic invalid config");
++        assert_eq!(DedupConfig::load_with_env(&path, None).window, Some(DEFAULT_WINDOW));
++
++        let mut disabled = Deduper::new(DedupConfig { window: None });
++        assert_eq!(
++            disabled.decide(Level::ERROR, "synthetic_mod", "same", Duration::from_secs(0)),
++            Decision::Write(None)
++        );
++        assert_eq!(
++            disabled.decide(Level::ERROR, "synthetic_mod", "same", Duration::from_secs(0)),
++            Decision::Write(None)
++        );
++
++        fs::remove_dir_all(&dir).expect("synthetic cleanup");
++    }
++}
+diff --git a/crates/watchdog/garden_diagnostics/src/logging/layer.rs b/crates/watchdog/garden_diagnostics/src/logging/layer.rs
+index 75f2de264..86cf68e16 100644
+--- a/crates/watchdog/garden_diagnostics/src/logging/layer.rs
++++ b/crates/watchdog/garden_diagnostics/src/logging/layer.rs
+@@ -35,6 +35,7 @@ impl<S: Subscriber> Layer<S> for Tap {
+         let thread = current.name().unwrap_or("unnamed");
+         let mut message = Text(String::new());
+         event.record(&mut message);
++        let trimmed = message.0.trim();
+         let line = format!(
+             "{} {} [{thread}] {}:{}",
+             clock::now().iso(),
+@@ -42,9 +43,9 @@ impl<S: Subscriber> Layer<S> for Tap {
+             metadata.target(),
+             message.0
+         );
+-        self.0.push(thread, line);
++        self.0.push(thread, line, *metadata.level(), metadata.target(), trimmed);
+         if *metadata.level() == Level::ERROR && !metadata.target().starts_with("garden_diagnostics") {
+-            self.0.record_error(metadata.target(), message.0.trim().to_owned());
++            self.0.record_error(metadata.target(), trimmed.to_owned());
+         }
+     }
+ }
+@@ -71,6 +72,7 @@ mod tests {
+         let journal = Journal {
+             recent: Arc::default(),
+             errors: Arc::default(),
++            error_count: Arc::default(),
+             file,
+             path: PathBuf::from("synthetic.log"),
+         };
+diff --git a/crates/watchdog/garden_diagnostics/src/logging/mod.rs b/crates/watchdog/garden_diagnostics/src/logging/mod.rs
+index 5cb083dcf..f799d49d5 100644
+--- a/crates/watchdog/garden_diagnostics/src/logging/mod.rs
++++ b/crates/watchdog/garden_diagnostics/src/logging/mod.rs
+@@ -1,11 +1,15 @@
++pub(crate) mod dedup;
+ mod layer;
+ mod writer;
+ 
+ use std::collections::{BTreeMap, HashSet, VecDeque};
+ use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::mpsc::{self, Sender};
+ use std::sync::{Arc, Mutex};
+ 
++use bevy::log::tracing::Level;
++
+ pub use layer::log_layer;
+ 
+ const KEPT_LINES: usize = 400;
+@@ -24,11 +28,20 @@ struct RuntimeErrors {
+     queue: VecDeque<(String, String)>,
+ }
+ 
++#[derive(Debug)]
++pub(super) struct LogEntry {
++    pub(super) line: String,
++    pub(super) level: Level,
++    pub(super) target: String,
++    pub(super) message: String,
++}
++
+ #[derive(Debug, Clone, bevy::prelude::Resource)]
+ pub(crate) struct Journal {
+     recent: Arc<Mutex<Recent>>,
+     errors: Arc<Mutex<RuntimeErrors>>,
+-    file: Sender<String>,
++    error_count: Arc<AtomicU64>,
++    file: Sender<LogEntry>,
+     path: PathBuf,
+ }
+ 
+@@ -44,14 +57,20 @@ impl Journal {
+     pub(crate) fn open(logs: &Path) -> std::io::Result<Self> {
+         let (file, lines) = mpsc::channel();
+         let path = writer::start(logs, lines)?;
+-        Ok(Self { recent: Arc::default(), errors: Arc::default(), file, path })
++        Ok(Self {
++            recent: Arc::default(),
++            errors: Arc::default(),
++            error_count: Arc::default(),
++            file,
++            path,
++        })
+     }
+ 
+     pub(crate) fn path(&self) -> &Path {
+         &self.path
+     }
+ 
+-    fn push(&self, thread: &str, line: String) {
++    fn push(&self, thread: &str, line: String, level: Level, target: &str, message: &str) {
+         if let Ok(mut recent) = self.recent.lock() {
+             if recent.lines.len() == KEPT_LINES {
+                 recent.lines.pop_front();
+@@ -59,7 +78,8 @@ impl Journal {
+             recent.lines.push_back(line.clone());
+             recent.threads.insert(thread.to_owned(), line.clone());
+         }
+-        if self.file.send(line).is_err() {
++        let entry = LogEntry { line, level, target: target.to_owned(), message: message.to_owned() };
++        if self.file.send(entry).is_err() {
+             eprintln!("the log file writer has stopped");
+         }
+     }
+@@ -72,7 +92,8 @@ impl Journal {
+             recent.lines.push_back(line.clone());
+             recent.threads.insert(thread.to_owned(), line.clone());
+         }
+-        let _ = self.file.send(line);
++        let entry = LogEntry { level: Level::ERROR, target: thread.to_owned(), message: line.clone(), line };
++        let _ = self.file.send(entry);
+     }
+ 
+     pub(crate) fn record_error(&self, target: &str, message: String) {
+@@ -91,6 +112,11 @@ impl Journal {
+         if errors.queue.len() < MAX_QUEUED_ERRORS {
+             errors.queue.push_back((target.to_owned(), message));
+         }
++        self.error_count.fetch_add(1, Ordering::Relaxed);
++    }
++
++    pub(crate) fn error_count(&self) -> u64 {
++        self.error_count.load(Ordering::Relaxed)
+     }
+ 
+     pub(crate) fn take_errors(&self) -> Vec<(String, String)> {
+@@ -122,6 +148,7 @@ mod tests {
+         let journal = Journal {
+             recent: Arc::default(),
+             errors: Arc::default(),
++            error_count: Arc::default(),
+             file,
+             path: PathBuf::from("synthetic.log"),
+         };
+diff --git a/crates/watchdog/garden_diagnostics/src/logging/writer.rs b/crates/watchdog/garden_diagnostics/src/logging/writer.rs
+index fa537d49d..696e01ad3 100644
+--- a/crates/watchdog/garden_diagnostics/src/logging/writer.rs
++++ b/crates/watchdog/garden_diagnostics/src/logging/writer.rs
+@@ -1,16 +1,22 @@
+ use std::fs::{self, File};
+ use std::io::{self, BufWriter, Write};
+ use std::path::{Path, PathBuf};
+-use std::sync::mpsc::Receiver;
++use std::sync::mpsc::{Receiver, RecvTimeoutError};
+ use std::thread;
++use std::time::{Duration, Instant};
+ 
++use bevy::log::tracing::Level;
++
++use super::LogEntry;
++use super::dedup::{Decision, DedupConfig, Deduper};
+ use crate::{clock, files};
+ 
+ const PREFIX: &str = "gardenbevy-";
+ const KEPT_FILES: usize = 10;
+ const PART_BYTES: usize = 5 * 1024 * 1024;
++const IDLE_FLUSH: Duration = Duration::from_secs(1);
+ 
+-pub(super) fn start(logs: &Path, lines: Receiver<String>) -> io::Result<PathBuf> {
++pub(super) fn start(logs: &Path, lines: Receiver<LogEntry>) -> io::Result<PathBuf> {
+     fs::create_dir_all(logs)?;
+     let old = files::files_named(logs, PREFIX, "log")?;
+     for path in old.iter().take(old.len().saturating_sub(KEPT_FILES - 1)) {
+@@ -30,23 +36,77 @@ pub(super) fn start(logs: &Path, lines: Receiver<String>) -> io::Result<PathBuf>
+     Ok(first)
+ }
+ 
+-fn write(logs: &Path, name: &str, file: File, lines: &Receiver<String>) -> io::Result<()> {
++fn write_line(out: &mut BufWriter<File>, size: &mut usize, line: &str) -> io::Result<()> {
++    writeln!(out, "{line}")?;
++    *size += line.len() + 1;
++    Ok(())
++}
++
++fn rotate(logs: &Path, name: &str, out: BufWriter<File>, part: usize) -> io::Result<BufWriter<File>> {
++    drop(out);
++    let newest = logs.join(format!("{name}.log"));
++    fs::rename(&newest, logs.join(format!("{name}-part{part}.log")))?;
++    Ok(BufWriter::new(File::create(newest)?))
++}
++
++fn write(logs: &Path, name: &str, file: File, lines: &Receiver<LogEntry>) -> io::Result<()> {
++    let config = logs
++        .parent()
++        .map(|root| DedupConfig::load(&root.join("log-dedup.json")))
++        .unwrap_or_default();
++    let mut deduper = Deduper::new(config);
++    let start = Instant::now();
+     let mut out = BufWriter::new(file);
+-    let (mut size, mut part) = (0, 1);
+-    while let Ok(first) = lines.recv() {
+-        for line in std::iter::once(first).chain(lines.try_iter()) {
+-            writeln!(out, "{line}")?;
+-            size += line.len() + 1;
+-        }
+-        out.flush()?;
+-        if size >= PART_BYTES {
+-            part += 1;
+-            size = 0;
+-            drop(out);
+-            let newest = logs.join(format!("{name}.log"));
+-            fs::rename(&newest, logs.join(format!("{name}-part{part}.log")))?;
+-            out = BufWriter::new(File::create(newest)?);
++    let (mut size, mut part) = (0_usize, 1_usize);
++    loop {
++        match lines.recv_timeout(IDLE_FLUSH) {
++            Ok(first) => {
++                for entry in std::iter::once(first).chain(lines.try_iter()) {
++                    let now = start.elapsed();
++                    match deduper.decide(entry.level, &entry.target, &entry.message, now) {
++                        Decision::Write(summary) => {
++                            if let Some(summary) = summary {
++                                write_line(&mut out, &mut size, &summary)?;
++                            }
++                            write_line(&mut out, &mut size, &entry.line)?;
++                            if entry.level == Level::ERROR {
++                                out.flush()?;
++                            }
++                        }
++                        Decision::Suppress => {}
++                    }
++                }
++                for summary in deduper.flush_expired(start.elapsed()) {
++                    write_line(&mut out, &mut size, &summary)?;
++                }
++                out.flush()?;
++                if size >= PART_BYTES {
++                    part += 1;
++                    size = 0;
++                    out = rotate(logs, name, out, part)?;
++                }
++            }
++            Err(RecvTimeoutError::Timeout) => {
++                let expired = deduper.flush_expired(start.elapsed());
++                if !expired.is_empty() {
++                    for summary in expired {
++                        write_line(&mut out, &mut size, &summary)?;
++                    }
++                    out.flush()?;
++                    if size >= PART_BYTES {
++                        part += 1;
++                        size = 0;
++                        out = rotate(logs, name, out, part)?;
++                    }
++                }
++            }
++            Err(RecvTimeoutError::Disconnected) => {
++                for summary in deduper.flush_expired(start.elapsed()) {
++                    write_line(&mut out, &mut size, &summary)?;
++                }
++                out.flush()?;
++                return Ok(());
++            }
+         }
+     }
+-    Ok(())
+ }
+diff --git a/crates/watchdog/garden_diagnostics/src/mods.rs b/crates/watchdog/garden_diagnostics/src/mods.rs
+new file mode 100644
+index 000000000..9f106b767
+--- /dev/null
++++ b/crates/watchdog/garden_diagnostics/src/mods.rs
+@@ -0,0 +1,151 @@
++use std::fs;
++use std::io;
++use std::path::{Path, PathBuf};
++use std::time::UNIX_EPOCH;
++
++use bevy::log::warn;
++use garden_radicle::mods::plugin_list_path;
++use serde::Serialize;
++
++use crate::files::{self, Folders};
++
++const SCHEMA_VERSION: u32 = 1;
++const FILE_NAME: &str = "mods.json";
++const SOURCE_PLUGINS_TXT: &str = "plugins_txt";
++const SOURCE_UNAVAILABLE: &str = "unavailable";
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub(crate) struct PluginList {
++    pub(crate) path: Option<PathBuf>,
++    pub(crate) source: &'static str,
++    pub(crate) size: Option<u64>,
++    pub(crate) modified: Option<u64>,
++    pub(crate) lines: Option<usize>,
++}
++
++impl PluginList {
++    fn unavailable() -> Self {
++        Self { path: None, source: SOURCE_UNAVAILABLE, size: None, modified: None, lines: None }
++    }
++
++    fn inspect(path: Option<&Path>) -> Self {
++        let Some(path) = path else {
++            return Self::unavailable();
++        };
++        let bytes = match fs::read(path) {
++            Ok(bytes) => bytes,
++            Err(error) if error.kind() == io::ErrorKind::NotFound => return Self::unavailable(),
++            Err(error) => {
++                warn!("could not read plugin list {}: {error}", path.display());
++                return Self::unavailable();
++            }
++        };
++        let modified = fs::metadata(path)
++            .ok()
++            .and_then(|meta| meta.modified().ok())
++            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
++            .map(|duration| duration.as_secs());
++        let lines = String::from_utf8_lossy(&bytes).lines().count();
++        Self {
++            path: Some(path.to_path_buf()),
++            source: SOURCE_PLUGINS_TXT,
++            size: Some(bytes.len() as u64),
++            modified,
++            lines: Some(lines),
++        }
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub(crate) struct Mods {
++    pub(crate) schema_version: u32,
++    pub(crate) count: usize,
++    pub(crate) plugins: Vec<String>,
++    pub(crate) plugin_list: PluginList,
++}
++
++impl Mods {
++    fn collect(plugins: &[String], list: Option<&Path>) -> Self {
++        Self {
++            schema_version: SCHEMA_VERSION,
++            count: plugins.len(),
++            plugins: plugins.to_vec(),
++            plugin_list: PluginList::inspect(list),
++        }
++    }
++}
++
++pub(crate) fn write(folders: &Folders, plugins: &[String]) {
++    let list = plugin_list_path();
++    write_with_list(folders, plugins, list.as_deref());
++}
++
++fn write_with_list(folders: &Folders, plugins: &[String], list: Option<&Path>) {
++    let mods = Mods::collect(plugins, list);
++    let path = folders.logs.join(FILE_NAME);
++    if let Err(error) = files::write_json(&path, &mods) {
++        warn!("could not write {}: {error}", path.display());
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::fs;
++
++    use serde_json::Value;
++
++    use super::{FILE_NAME, Mods, SOURCE_PLUGINS_TXT, SOURCE_UNAVAILABLE, write_with_list};
++    use crate::files::{self, Folders};
++
++    #[test]
++    fn synthetic_mods_serialises_camel_case_with_schema_version_and_missing_list() {
++        let root = std::env::temp_dir().join(format!("synthetic_mods_missing_{}", files::unique()));
++        let folders = Folders::beside(&root.join("settings.json"));
++        let plugins = ["Fallout4.esm".to_owned(), "SyntheticMod.esp".to_owned()];
++
++        write_with_list(&folders, &plugins, Some(&root.join("missing_plugins.txt")));
++
++        let text = fs::read_to_string(folders.logs.join(FILE_NAME)).expect("synthetic mods json");
++        let parsed: Value = serde_json::from_str(&text).expect("synthetic json");
++        assert_eq!(parsed["schemaVersion"], 1);
++        assert_eq!(parsed["count"], 2);
++        assert_eq!(parsed["plugins"][0], "Fallout4.esm");
++        assert_eq!(parsed["plugins"][1], "SyntheticMod.esp");
++        assert!(parsed["pluginList"]["path"].is_null());
++        assert_eq!(parsed["pluginList"]["source"], SOURCE_UNAVAILABLE);
++        assert!(parsed["pluginList"]["size"].is_null());
++        assert!(parsed["pluginList"]["lines"].is_null());
++
++        fs::remove_dir_all(&root).expect("synthetic cleanup");
++    }
++
++    #[test]
++    fn synthetic_plugin_list_size_and_lines_are_stable_for_bytes() {
++        let root = std::env::temp_dir().join(format!("synthetic_mods_list_{}", files::unique()));
++        let folders = Folders::beside(&root.join("settings.json"));
++        let list_path = root.join("plugins.txt");
++        let content = b"# synthetic header\n*Fallout4.esm\n*SyntheticMod.esp\n";
++        files::write_whole(&list_path, content).expect("synthetic plugins.txt");
++        let plugins = ["Fallout4.esm".to_owned(), "SyntheticMod.esp".to_owned()];
++
++        let first = Mods::collect(&plugins, Some(&list_path));
++        let second = Mods::collect(&plugins, Some(&list_path));
++        assert_eq!(first, second);
++        assert_eq!(first.plugin_list.source, SOURCE_PLUGINS_TXT);
++        assert_eq!(first.plugin_list.size, Some(content.len() as u64));
++        assert_eq!(first.plugin_list.lines, Some(3));
++        assert!(first.plugin_list.modified.is_some());
++
++        write_with_list(&folders, &plugins, Some(&list_path));
++        let text = fs::read_to_string(folders.logs.join(FILE_NAME)).expect("synthetic mods json");
++        let parsed: Value = serde_json::from_str(&text).expect("synthetic json");
++        assert_eq!(parsed["schemaVersion"], 1);
++        assert_eq!(parsed["pluginList"]["size"], content.len() as u64);
++        assert_eq!(parsed["pluginList"]["lines"], 3);
++        assert_eq!(parsed["pluginList"]["source"], SOURCE_PLUGINS_TXT);
++
++        fs::remove_dir_all(&root).expect("synthetic cleanup");
++    }
++}
+diff --git a/crates/watchdog/garden_diagnostics/src/retention.rs b/crates/watchdog/garden_diagnostics/src/retention.rs
+new file mode 100644
+index 000000000..644549a5f
+--- /dev/null
++++ b/crates/watchdog/garden_diagnostics/src/retention.rs
+@@ -0,0 +1,272 @@
++use std::fs;
++use std::io;
++use std::path::{Path, PathBuf};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use bevy::log::warn;
++
++use crate::files::{self, Folders};
++
++const KEPT_SNAPSHOT_RUNS: usize = 5;
++const MAX_BYTES: u64 = 256 * 1024 * 1024;
++const KEPT_RING_DUMPS: usize = 100;
++const RUN_PREFIX: &str = "run-";
++
++struct SizedFile {
++    path: PathBuf,
++    size: u64,
++    modified: SystemTime,
++}
++
++pub(crate) fn prune(folders: &Folders) {
++    prune_with_limits(folders, KEPT_SNAPSHOT_RUNS, MAX_BYTES, KEPT_RING_DUMPS);
++}
++
++fn prune_with_limits(folders: &Folders, kept_runs: usize, max_bytes: u64, kept_dumps: usize) {
++    prune_snapshots(&folders.logs.join("snapshots"), kept_runs, max_bytes);
++    prune_crash_zips(&folders.crashes, max_bytes);
++    prune_ring_dumps(&folders.logs.join("ring_dumps"), kept_dumps);
++}
++
++fn prune_snapshots(root: &Path, kept_runs: usize, max_bytes: u64) {
++    let entries = match fs::read_dir(root) {
++        Ok(entries) => entries,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
++        Err(error) => {
++            warn!("could not read snapshot folder {}: {error}", root.display());
++            return;
++        }
++    };
++    let mut runs = Vec::new();
++    for entry in entries {
++        let entry = match entry {
++            Ok(entry) => entry,
++            Err(error) => {
++                warn!("could not inspect snapshot entry in {}: {error}", root.display());
++                continue;
++            }
++        };
++        let path = entry.path();
++        let is_run = path
++            .file_name()
++            .and_then(|name| name.to_str())
++            .is_some_and(|name| name.starts_with(RUN_PREFIX));
++        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
++        if is_run && is_dir {
++            runs.push(path);
++        }
++    }
++    runs.sort();
++    let drop_count = runs.len().saturating_sub(kept_runs);
++    for old in &runs[..drop_count] {
++        if let Err(error) = fs::remove_dir_all(old) {
++            warn!("could not remove old snapshot run {}: {error}", old.display());
++        }
++    }
++    for kept in &runs[drop_count..] {
++        let mut files = Vec::new();
++        collect_files(kept, &mut files);
++        trim_files_to_cap(files, max_bytes);
++    }
++}
++
++fn prune_crash_zips(crashes: &Path, max_bytes: u64) {
++    let paths = match files::files_named(crashes, "", "zip") {
++        Ok(paths) => paths,
++        Err(error) => {
++            warn!("could not list crash archives in {}: {error}", crashes.display());
++            return;
++        }
++    };
++    let mut archives = Vec::new();
++    for path in paths {
++        match fs::metadata(&path) {
++            Ok(meta) if meta.is_file() => archives.push(SizedFile {
++                path,
++                size: meta.len(),
++                modified: meta.modified().unwrap_or(UNIX_EPOCH),
++            }),
++            Ok(_) => {}
++            Err(error) => warn!("could not inspect crash archive {}: {error}", path.display()),
++        }
++    }
++    trim_files_to_cap(archives, max_bytes);
++}
++
++fn prune_ring_dumps(ring_dumps: &Path, kept_dumps: usize) {
++    let dumps = match files::files_named(ring_dumps, "", "json") {
++        Ok(dumps) => dumps,
++        Err(error) => {
++            warn!("could not list ring dumps in {}: {error}", ring_dumps.display());
++            return;
++        }
++    };
++    for path in dumps.iter().take(dumps.len().saturating_sub(kept_dumps)) {
++        if let Err(error) = fs::remove_file(path) {
++            warn!("could not remove old ring dump {}: {error}", path.display());
++        }
++    }
++}
++
++fn collect_files(dir: &Path, out: &mut Vec<SizedFile>) {
++    let entries = match fs::read_dir(dir) {
++        Ok(entries) => entries,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
++        Err(error) => {
++            warn!("could not read {}: {error}", dir.display());
++            return;
++        }
++    };
++    for entry in entries {
++        let entry = match entry {
++            Ok(entry) => entry,
++            Err(error) => {
++                warn!("could not inspect entry in {}: {error}", dir.display());
++                continue;
++            }
++        };
++        let path = entry.path();
++        let kind = match entry.file_type() {
++            Ok(kind) => kind,
++            Err(error) => {
++                warn!("could not inspect {}: {error}", path.display());
++                continue;
++            }
++        };
++        if kind.is_dir() {
++            collect_files(&path, out);
++        } else if kind.is_file() {
++            match entry.metadata() {
++                Ok(meta) => out.push(SizedFile {
++                    path,
++                    size: meta.len(),
++                    modified: meta.modified().unwrap_or(UNIX_EPOCH),
++                }),
++                Err(error) => warn!("could not stat {}: {error}", path.display()),
++            }
++        }
++    }
++}
++
++fn trim_files_to_cap(mut files: Vec<SizedFile>, max_bytes: u64) {
++    let mut total: u64 = files.iter().map(|file| file.size).sum();
++    if total <= max_bytes {
++        return;
++    }
++    files.sort_by(|left, right| left.modified.cmp(&right.modified).then_with(|| left.path.cmp(&right.path)));
++    for file in files {
++        if total <= max_bytes {
++            break;
++        }
++        match fs::remove_file(&file.path) {
++            Ok(()) => total = total.saturating_sub(file.size),
++            Err(error) => warn!("could not remove {}: {error}", file.path.display()),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::fs;
++    use std::path::PathBuf;
++
++    use super::{prune, prune_with_limits};
++    use crate::files::{self, Folders};
++
++    fn synthetic_folders(tag: &str) -> (PathBuf, Folders) {
++        let root = std::env::temp_dir().join(format!("synthetic_retention_{tag}_{}", files::unique()));
++        let folders = Folders::beside(&root.join("settings.json"));
++        (root, folders)
++    }
++
++    #[test]
++    fn synthetic_snapshot_runs_keep_newest_five_and_leave_unrelated_untouched() {
++        let (root, folders) = synthetic_folders("runs");
++        let snapshots = folders.logs.join("snapshots");
++        for index in 1..=7 {
++            let run = snapshots.join(format!("run-2026010{index}-000000-{index}"));
++            files::write_whole(&run.join("auto_001.jpg"), b"synthetic").expect("synthetic snapshot");
++        }
++        let unrelated = snapshots.join("keep_me");
++        files::write_whole(&unrelated.join("note.txt"), b"synthetic").expect("synthetic note");
++        let state = folders.logs.join("state").join("last_known_state.json");
++        files::write_whole(&state, b"{}").expect("synthetic state");
++
++        prune(&folders);
++
++        for index in 1..=2 {
++            assert!(!snapshots.join(format!("run-2026010{index}-000000-{index}")).exists());
++        }
++        for index in 3..=7 {
++            assert!(snapshots.join(format!("run-2026010{index}-000000-{index}")).is_dir());
++        }
++        assert!(unrelated.join("note.txt").is_file());
++        assert!(state.is_file());
++
++        fs::remove_dir_all(&root).expect("synthetic cleanup");
++    }
++
++    #[test]
++    fn synthetic_oversized_run_folder_trims_oldest_files_under_cap() {
++        let (root, folders) = synthetic_folders("cap");
++        let run = folders.logs.join("snapshots").join("run-20260101-000000-1");
++        let payload = [b'x'; 400];
++        for index in 1..=4 {
++            files::write_whole(&run.join(format!("auto_{index:03}.jpg")), &payload).expect("synthetic image");
++        }
++
++        prune_with_limits(&folders, 5, 900, 100);
++
++        assert!(!run.join("auto_001.jpg").exists());
++        assert!(!run.join("auto_002.jpg").exists());
++        assert!(run.join("auto_003.jpg").is_file());
++        assert!(run.join("auto_004.jpg").is_file());
++
++        fs::remove_dir_all(&root).expect("synthetic cleanup");
++    }
++
++    #[test]
++    fn synthetic_crash_zips_capped_oldest_first_while_session_and_dumps_stay() {
++        let (root, folders) = synthetic_folders("crashes");
++        let payload = [b'z'; 300];
++        for index in 1..=4 {
++            files::write_whole(&folders.crashes.join(format!("crash-2026010{index}.zip")), &payload)
++                .expect("synthetic crash zip");
++        }
++        let session = folders.crashes.join("session-4242.json");
++        files::write_whole(&session, b"{}").expect("synthetic session");
++        let dump = folders.dumps.join("synthetic.dmp");
++        files::write_whole(&dump, &[b'd'; 1000]).expect("synthetic dump");
++
++        prune_with_limits(&folders, 5, 700, 100);
++
++        assert!(!folders.crashes.join("crash-20260101.zip").exists());
++        assert!(!folders.crashes.join("crash-20260102.zip").exists());
++        assert!(folders.crashes.join("crash-20260103.zip").is_file());
++        assert!(folders.crashes.join("crash-20260104.zip").is_file());
++        assert!(session.is_file());
++        assert!(dump.is_file());
++
++        fs::remove_dir_all(&root).expect("synthetic cleanup");
++    }
++
++    #[test]
++    fn synthetic_ring_dumps_capped_to_one_hundred() {
++        let (root, folders) = synthetic_folders("ring_dumps");
++        let dumps = folders.logs.join("ring_dumps");
++        for index in 1..=105 {
++            files::write_whole(&dumps.join(format!("ring-{index:04}.json")), b"{}").expect("synthetic dump");
++        }
++
++        prune(&folders);
++
++        for index in 1..=5 {
++            assert!(!dumps.join(format!("ring-{index:04}.json")).exists());
++        }
++        for index in 6..=105 {
++            assert!(dumps.join(format!("ring-{index:04}.json")).is_file());
++        }
++
++        fs::remove_dir_all(&root).expect("synthetic cleanup");
++    }
++}
+diff --git a/crates/watchdog/garden_diagnostics/src/screens/mod.rs b/crates/watchdog/garden_diagnostics/src/screens/mod.rs
+index e35927b11..178499cae 100644
+--- a/crates/watchdog/garden_diagnostics/src/screens/mod.rs
++++ b/crates/watchdog/garden_diagnostics/src/screens/mod.rs
+@@ -1,21 +1,30 @@
+ mod actions;
+ mod capture;
+ mod input;
++mod snapshot;
+ mod view;
+ 
+-use std::sync::{Arc, Mutex};
++use std::path::PathBuf;
++use std::sync::{Arc, Mutex, PoisonError};
+ 
+ use bevy::input::InputSystems;
++use bevy::log::warn;
+ use bevy::prelude::*;
++use bevy::time::Real;
+ use bevy::ui::UiSystems;
+ use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+ use garden_core::{BugReportOpen, Finding, Findings, MoviePlaying, PrivacyScreenAsked};
+-use garden_state::{GameMenu, GameState, OpenMenus};
++use garden_state::{GameMenu, GameState, OpenMenus, PlayMode};
++use serde_json::json;
+ 
+-use crate::crash::Report;
++use crate::crash::{Report, state as crash_state};
++use crate::frame_rate;
+ use crate::hub::Hub;
++use crate::input::InputRing;
++use crate::logging::Journal;
+ use crate::privacy::Tier;
+-use crate::report::{Draft, Field};
++use crate::report::{self, Draft, Field};
++use crate::telemetry::{performance, ring};
+ use crate::watchdog::{Domain, Limit};
+ use capture::Shot;
+ 
+@@ -133,16 +142,178 @@ impl Screen {
+     }
+ }
+ 
++#[derive(Resource)]
++struct SnapshotState {
++    schedule: snapshot::Schedule,
++    run_dir: Arc<PathBuf>,
++    last_errors: u64,
++    was_playing: bool,
++}
++
+ pub(crate) struct ScreensPlugin;
+ 
+ impl Plugin for ScreensPlugin {
+     fn build(&self, app: &mut App) {
+         app.init_resource::<Screen>()
+             .init_resource::<Shot>()
++            .init_resource::<snapshot::SnapshotKey>()
++            .init_resource::<snapshot::ManualRequest>()
+             .add_message::<PrivacyScreenAsked>()
+             .configure_sets(PreUpdate, DiagnosticsInput.after(InputSystems).before(UiSystems::Focus))
+             .add_systems(PreUpdate, input::read.in_set(DiagnosticsInput))
+-            .add_systems(Update, (advance, hold_game, view::draw).chain());
++            .add_systems(Update, (advance, hold_game, view::draw, snapshot::key).chain())
++            .add_systems(Last, drive_snapshots);
++        if let Some(hub) = app.world().get_resource::<Hub>()
++            && hub.local_enabled
++        {
++            let run_dir = Arc::new(snapshot::run_dir(&hub.folders));
++            let last_errors = hub.journal.as_ref().map_or(0, Journal::error_count);
++            match snapshot::Writer::start(snapshot::MAX_EDGE, snapshot::JPEG_QUALITY) {
++                Ok(writer) => {
++                    app.insert_resource(writer).insert_resource(SnapshotState {
++                        schedule: snapshot::Schedule::new(),
++                        run_dir,
++                        last_errors,
++                        was_playing: false,
++                    });
++                }
++                Err(error) => warn!("the snapshot writer could not start: {error}"),
++            }
++        }
++    }
++}
++
++fn snapshot_context(hub: &Hub, input_ring: Option<&InputRing>, reason: Option<String>) -> snapshot::Context {
++    let recent_input = input_ring
++        .map(|ring| ring.0.lock().unwrap_or_else(PoisonError::into_inner).entries())
++        .unwrap_or_default();
++    let network = hub.latency_latest().filter(|latest| latest.ms.is_some()).map(|latest| {
++        json!({
++            "ms": latest.ms,
++            "target": latest.target,
++            "utc": latest.utc,
++        })
++    });
++    snapshot::Context { reason, recent_input, network, audio: None, assets: None }
++}
++
++fn snapshot_document(hub: &Hub) -> crash_state::Document {
++    let mut marker = crash_state::Marker::new(report::VERSION, report::COMMIT);
++    marker.update(hub.state_values());
++    marker.ring_dump(hub.last_ring_dump());
++    marker.document()
++}
++
++#[allow(clippy::too_many_arguments, reason = "dispatches windowed or headless snapshot capture")]
++fn take_snapshot(
++    commands: &mut Commands,
++    writer: &snapshot::Writer,
++    headless: bool,
++    trigger: snapshot::Trigger,
++    run_dir: &Arc<PathBuf>,
++    hub: &Hub,
++    input_ring: Option<&InputRing>,
++    reason: Option<String>,
++) {
++    let doc = snapshot_document(hub);
++    let context = snapshot_context(hub, input_ring, reason);
++    if headless {
++        snapshot::capture_headless(
++            writer,
++            true,
++            trigger,
++            run_dir,
++            doc,
++            context,
++            "headless display: no viewport image",
++        );
++    } else {
++        snapshot::capture(commands, writer, true, trigger, Arc::clone(run_dir), doc, context);
++    }
++}
++
++#[allow(clippy::too_many_arguments, reason = "evaluates manual, event and auto snapshot triggers")]
++fn drive_snapshots(
++    mut commands: Commands,
++    hub: Res<Hub>,
++    time: Res<Time<Real>>,
++    clock: Res<Time<Virtual>>,
++    state: Option<Res<State<GameState>>>,
++    mode: Option<Res<State<PlayMode>>>,
++    report: Option<Res<BugReportOpen>>,
++    input_ring: Option<Res<InputRing>>,
++    windows: Query<(), With<PrimaryWindow>>,
++    writer: Option<Res<snapshot::Writer>>,
++    mut manual: ResMut<snapshot::ManualRequest>,
++    snapshots: Option<ResMut<SnapshotState>>,
++) {
++    let manual_requested = std::mem::take(&mut manual.pending);
++    if !hub.local_enabled {
++        return;
++    }
++    let Some(writer) = writer else {
++        return;
++    };
++    let Some(mut snapshots) = snapshots else {
++        return;
++    };
++    let playing = frame_rate::is_playing(&clock, state.as_deref(), mode.as_deref(), report.as_deref());
++    let stable_play = playing && snapshots.was_playing;
++    snapshots.was_playing = playing;
++    let now = time.elapsed();
++    let ms = time.delta_secs() * 1000.0;
++    if stable_play {
++        snapshots.schedule.observe_frame(now, ms);
++    }
++    let current_errors = hub.journal.as_ref().map_or(0, Journal::error_count);
++    let new_error = current_errors > snapshots.last_errors;
++    snapshots.last_errors = current_errors;
++    let headless = windows.is_empty();
++
++    if manual_requested && playing {
++        hub.request_ring_dump(ring::DumpKind::Manual);
++        take_snapshot(
++            &mut commands,
++            &writer,
++            headless,
++            snapshot::Trigger::Manual,
++            &snapshots.run_dir,
++            &hub,
++            input_ring.as_deref(),
++            Some("manual".to_owned()),
++        );
++        return;
++    }
++    let hitch = stable_play && ms > performance::HITCH_THRESHOLD_MS;
++    if (new_error || hitch) && playing && snapshots.schedule.due(now, snapshot::Trigger::Event) {
++        let reason = if new_error {
++            Some("runtime error".to_owned())
++        } else {
++            Some(format!("frame hitch ({ms:.0} ms)"))
++        };
++        take_snapshot(
++            &mut commands,
++            &writer,
++            headless,
++            snapshot::Trigger::Event,
++            &snapshots.run_dir,
++            &hub,
++            input_ring.as_deref(),
++            reason,
++        );
++        return;
++    }
++    if stable_play && snapshots.schedule.due(now, snapshot::Trigger::Auto) {
++        take_snapshot(
++            &mut commands,
++            &writer,
++            headless,
++            snapshot::Trigger::Auto,
++            &snapshots.run_dir,
++            &hub,
++            input_ring.as_deref(),
++            None,
++        );
+     }
+ }
+ 
+diff --git a/crates/watchdog/garden_diagnostics/src/screens/snapshot.rs b/crates/watchdog/garden_diagnostics/src/screens/snapshot.rs
+new file mode 100644
+index 000000000..a42affa08
+--- /dev/null
++++ b/crates/watchdog/garden_diagnostics/src/screens/snapshot.rs
+@@ -0,0 +1,566 @@
++use std::io::{self, Cursor};
++use std::path::{Path, PathBuf};
++use std::sync::mpsc::{self, SyncSender, TrySendError};
++use std::sync::{Arc, Mutex, PoisonError};
++use std::thread::{self, JoinHandle};
++use std::time::Duration;
++
++use bevy::log::warn;
++use bevy::prelude::*;
++use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
++use image::DynamicImage;
++use image::codecs::jpeg::JpegEncoder;
++use image::codecs::png::PngEncoder;
++use image::imageops::FilterType;
++use serde::{Deserialize, Serialize};
++use serde_json::Value;
++
++use crate::crash::state;
++use crate::files::{self, Folders};
++use crate::{clock, input};
++
++pub(crate) const JPEG_QUALITY: u8 = 85;
++pub(crate) const MAX_EDGE: u32 = 2560;
++pub(crate) const SNAPSHOT_KEY_ENV: &str = "GARDEN_SNAPSHOT_KEY";
++
++const AUTO_BASE: Duration = Duration::from_secs(10);
++const AUTO_CAP: Duration = Duration::from_secs(40);
++const QUIET_RESET: Duration = Duration::from_secs(60);
++const EVENT_COOLDOWN: Duration = Duration::from_secs(5);
++const HITCH_MS: f32 = 50.0;
++const DEFER_MS: f32 = 250.0;
++const OVERDUE_FACTOR: u32 = 4;
++const QUEUE_LIMIT: usize = 8;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Trigger {
++    Auto,
++    Event,
++    Manual,
++}
++
++impl Trigger {
++    pub(crate) fn tag(self) -> &'static str {
++        match self {
++            Self::Auto => "auto",
++            Self::Event => "event",
++            Self::Manual => "manual",
++        }
++    }
++
++    pub(crate) fn lossless(self) -> bool {
++        matches!(self, Self::Manual)
++    }
++}
++
++#[derive(Debug, Clone)]
++pub(crate) struct Schedule {
++    auto_interval: Duration,
++    last_auto: Duration,
++    last_event: Option<Duration>,
++    event_deferred_since: Option<Duration>,
++    quiet_since: Option<Duration>,
++    hitch_since_auto: bool,
++    frame_ms: f32,
++}
++
++impl Default for Schedule {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl Schedule {
++    pub(crate) fn new() -> Self {
++        Self {
++            auto_interval: AUTO_BASE,
++            last_auto: Duration::ZERO,
++            last_event: None,
++            event_deferred_since: None,
++            quiet_since: None,
++            hitch_since_auto: false,
++            frame_ms: 0.0,
++        }
++    }
++
++    pub(crate) fn observe_frame(&mut self, now: Duration, frame_ms: f32) {
++        self.frame_ms = frame_ms;
++        if frame_ms < HITCH_MS {
++            let quiet_start = *self.quiet_since.get_or_insert(now);
++            if now.saturating_sub(quiet_start) >= QUIET_RESET {
++                self.auto_interval = AUTO_BASE;
++            }
++            return;
++        }
++        self.quiet_since = None;
++        if frame_ms > HITCH_MS {
++            self.hitch_since_auto = true;
++        }
++    }
++
++    pub(crate) fn due(&mut self, now: Duration, kind: Trigger) -> bool {
++        match kind {
++            Trigger::Manual => true,
++            Trigger::Auto => self.auto_due(now),
++            Trigger::Event => self.event_due(now),
++        }
++    }
++
++    fn auto_due(&mut self, now: Duration) -> bool {
++        let elapsed = now.saturating_sub(self.last_auto);
++        if elapsed < self.auto_interval
++            || (self.frame_ms > DEFER_MS && elapsed < self.auto_interval * OVERDUE_FACTOR)
++        {
++            return false;
++        }
++        self.last_auto = now;
++        if self.frame_ms > HITCH_MS || self.hitch_since_auto {
++            self.auto_interval = (self.auto_interval * 2).min(AUTO_CAP);
++        }
++        self.hitch_since_auto = false;
++        true
++    }
++
++    fn event_due(&mut self, now: Duration) -> bool {
++        let overdue = EVENT_COOLDOWN * OVERDUE_FACTOR;
++        match self.last_event {
++            Some(previous) => {
++                let elapsed = now.saturating_sub(previous);
++                if elapsed < EVENT_COOLDOWN || (self.frame_ms > DEFER_MS && elapsed < overdue) {
++                    return false;
++                }
++            }
++            None if self.frame_ms > DEFER_MS => {
++                let since = *self.event_deferred_since.get_or_insert(now);
++                if now.saturating_sub(since) < overdue {
++                    return false;
++                }
++            }
++            None => {}
++        }
++        self.event_deferred_since = None;
++        self.last_event = Some(now);
++        true
++    }
++}
++
++#[derive(Debug, Clone, Default)]
++pub(crate) struct Context {
++    pub(crate) reason: Option<String>,
++    pub(crate) recent_input: Vec<input::Entry>,
++    pub(crate) network: Option<Value>,
++    pub(crate) audio: Option<Value>,
++    pub(crate) assets: Option<Value>,
++}
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub(crate) struct Sidecar {
++    #[serde(flatten)]
++    pub(crate) state: state::Document,
++    pub(crate) trigger: String,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(crate) reason: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(crate) image: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(crate) image_size: Option<[u32; 2]>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(crate) image_error: Option<String>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub(crate) recent_input: Vec<input::Entry>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(crate) network: Option<Value>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(crate) audio: Option<Value>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(crate) assets: Option<Value>,
++}
++
++struct Job {
++    image: Option<Image>,
++    image_error: Option<String>,
++    trigger: Trigger,
++    image_path: PathBuf,
++    state_path: PathBuf,
++    state: state::Document,
++    context: Context,
++}
++
++#[derive(Resource)]
++pub(crate) struct Writer {
++    sender: Arc<Mutex<Option<SyncSender<Job>>>>,
++    worker: Mutex<Option<JoinHandle<()>>>,
++}
++
++impl Writer {
++    pub(crate) fn start(max_edge: u32, jpeg_quality: u8) -> io::Result<Self> {
++        let (tx, rx) = mpsc::sync_channel::<Job>(QUEUE_LIMIT);
++        let worker = thread::Builder::new().name("snapshot-writer".into()).spawn(move || {
++            while let Ok(job) = rx.recv() {
++                process_job(job, max_edge, jpeg_quality);
++            }
++        })?;
++        Ok(Self { sender: Arc::new(Mutex::new(Some(tx))), worker: Mutex::new(Some(worker)) })
++    }
++
++    fn enqueue(&self, job: Job) {
++        enqueue_shared(&self.sender, job);
++    }
++}
++
++impl Drop for Writer {
++    fn drop(&mut self) {
++        self.sender.lock().unwrap_or_else(PoisonError::into_inner).take();
++        if let Some(worker) = self.worker.lock().unwrap_or_else(PoisonError::into_inner).take()
++            && worker.join().is_err()
++        {
++            warn!("the snapshot writer thread failed");
++        }
++    }
++}
++
++fn enqueue_shared(sender: &Mutex<Option<SyncSender<Job>>>, job: Job) {
++    let guard = sender.lock().unwrap_or_else(PoisonError::into_inner);
++    let Some(tx) = guard.as_ref() else {
++        return;
++    };
++    if let Err(error) = tx.try_send(job) {
++        match error {
++            TrySendError::Full(_) => warn!("snapshot dropped because the writer queue is full"),
++            TrySendError::Disconnected(_) => warn!("snapshot dropped because the writer stopped"),
++        }
++    }
++}
++
++pub(crate) fn run_dir(folders: &Folders) -> PathBuf {
++    folders.logs.join("snapshots").join(format!("run-{}-{}", clock::now().compact(), std::process::id()))
++}
++
++pub(crate) fn pair_paths(run_dir: &Path, trigger: Trigger, hhmmss: &str) -> (PathBuf, PathBuf) {
++    let stem = format!("{}_{hhmmss}", trigger.tag());
++    let ext = if trigger.lossless() { "png" } else { "jpg" };
++    (run_dir.join(format!("{stem}.{ext}")), run_dir.join(format!("{stem}.json")))
++}
++
++fn hhmmss_now() -> String {
++    let compact = clock::now().compact();
++    compact.rsplit('-').next().unwrap_or(&compact).to_owned()
++}
++
++fn downscale(image: DynamicImage, max_edge: u32) -> DynamicImage {
++    if max_edge == 0 {
++        return image;
++    }
++    let (width, height) = (image.width(), image.height());
++    let longest = width.max(height);
++    if longest <= max_edge {
++        return image;
++    }
++    let scale = f64::from(max_edge) / f64::from(longest);
++    let new_w = ((f64::from(width) * scale).round() as u32).max(1);
++    let new_h = ((f64::from(height) * scale).round() as u32).max(1);
++    image.resize_exact(new_w, new_h, FilterType::Triangle)
++}
++
++pub(crate) fn encode(
++    image: DynamicImage,
++    lossless: bool,
++    jpeg_quality: u8,
++    max_edge: u32,
++) -> Result<(Vec<u8>, [u32; 2]), String> {
++    let scaled = downscale(image, max_edge);
++    let rgb = scaled.to_rgb8();
++    let size = [rgb.width(), rgb.height()];
++    let mut bytes = Vec::new();
++    if lossless {
++        rgb.write_with_encoder(PngEncoder::new(Cursor::new(&mut bytes)))
++            .map_err(|error| error.to_string())?;
++    } else {
++        rgb.write_with_encoder(JpegEncoder::new_with_quality(Cursor::new(&mut bytes), jpeg_quality))
++            .map_err(|error| error.to_string())?;
++    }
++    Ok((bytes, size))
++}
++
++fn process_job(job: Job, max_edge: u32, jpeg_quality: u8) {
++    let mut sidecar = Sidecar {
++        state: job.state,
++        trigger: job.trigger.tag().to_owned(),
++        reason: job.context.reason,
++        image: None,
++        image_size: None,
++        image_error: job.image_error,
++        recent_input: job.context.recent_input,
++        network: job.context.network,
++        audio: job.context.audio,
++        assets: job.context.assets,
++    };
++    if let Some(captured) = job.image {
++        let written = captured
++            .try_into_dynamic()
++            .map_err(|error| error.to_string())
++            .and_then(|dynamic| encode(dynamic, job.trigger.lossless(), jpeg_quality, max_edge))
++            .and_then(|(bytes, size)| {
++                files::write_whole(&job.image_path, &bytes).map_err(|error| error.to_string())?;
++                Ok(size)
++            });
++        match written {
++            Ok(size) => {
++                sidecar.image = job.image_path.file_name().and_then(|name| name.to_str()).map(str::to_owned);
++                sidecar.image_size = Some(size);
++            }
++            Err(error) => {
++                warn!("snapshot image {} failed: {error}", job.image_path.display());
++                sidecar.image_error = Some(error);
++            }
++        }
++    } else if sidecar.image_error.is_none() {
++        sidecar.image_error = Some("headless display: no viewport image".to_owned());
++    }
++    if let Err(error) = files::write_json(&job.state_path, &sidecar) {
++        warn!("snapshot state {} could not be written: {error}", job.state_path.display());
++    }
++}
++
++pub(crate) fn capture(
++    commands: &mut Commands,
++    writer: &Writer,
++    enabled: bool,
++    trigger: Trigger,
++    run_dir: Arc<PathBuf>,
++    state: state::Document,
++    context: Context,
++) {
++    if !enabled {
++        return;
++    }
++    let (image_path, state_path) = pair_paths(&run_dir, trigger, &hhmmss_now());
++    let sender = writer.sender.clone();
++    let mut pending = Some((image_path, state_path, state, context));
++    commands.spawn(Screenshot::primary_window()).observe(move |captured: On<ScreenshotCaptured>| {
++        let Some((image_path, state_path, state, context)) = pending.take() else {
++            return;
++        };
++        enqueue_shared(
++            &sender,
++            Job {
++                image: Some(captured.image.clone()),
++                image_error: None,
++                trigger,
++                image_path,
++                state_path,
++                state,
++                context,
++            },
++        );
++    });
++}
++
++pub(crate) fn capture_headless(
++    writer: &Writer,
++    enabled: bool,
++    trigger: Trigger,
++    run_dir: &Path,
++    state: state::Document,
++    context: Context,
++    image_error: &str,
++) {
++    if !enabled {
++        return;
++    }
++    let (image_path, state_path) = pair_paths(run_dir, trigger, &hhmmss_now());
++    writer.enqueue(Job {
++        image: None,
++        image_error: Some(image_error.to_owned()),
++        trigger,
++        image_path,
++        state_path,
++        state,
++        context,
++    });
++}
++
++const FUNCTION_KEYS: [KeyCode; 12] = [
++    KeyCode::F1, KeyCode::F2, KeyCode::F3, KeyCode::F4, KeyCode::F5, KeyCode::F6,
++    KeyCode::F7, KeyCode::F8, KeyCode::F9, KeyCode::F10, KeyCode::F11, KeyCode::F12,
++];
++
++const LETTER_KEYS: [KeyCode; 26] = [
++    KeyCode::KeyA, KeyCode::KeyB, KeyCode::KeyC, KeyCode::KeyD, KeyCode::KeyE, KeyCode::KeyF,
++    KeyCode::KeyG, KeyCode::KeyH, KeyCode::KeyI, KeyCode::KeyJ, KeyCode::KeyK, KeyCode::KeyL,
++    KeyCode::KeyM, KeyCode::KeyN, KeyCode::KeyO, KeyCode::KeyP, KeyCode::KeyQ, KeyCode::KeyR,
++    KeyCode::KeyS, KeyCode::KeyT, KeyCode::KeyU, KeyCode::KeyV, KeyCode::KeyW, KeyCode::KeyX,
++    KeyCode::KeyY, KeyCode::KeyZ,
++];
++
++fn parse_key(name: &str) -> Option<KeyCode> {
++    let key = name.trim().to_ascii_uppercase();
++    if let Some(rest) = key.strip_prefix('F')
++        && let Ok(number) = rest.parse::<usize>()
++        && (1..=FUNCTION_KEYS.len()).contains(&number)
++    {
++        return Some(FUNCTION_KEYS[number - 1]);
++    }
++    if key.len() == 1 {
++        let byte = key.as_bytes()[0];
++        if byte.is_ascii_uppercase() {
++            return Some(LETTER_KEYS[usize::from(byte - b'A')]);
++        }
++    }
++    match key.as_str() {
++        "PRINTSCREEN" => Some(KeyCode::PrintScreen),
++        "SCROLLLOCK" => Some(KeyCode::ScrollLock),
++        "PAUSE" => Some(KeyCode::Pause),
++        "INSERT" => Some(KeyCode::Insert),
++        "HOME" => Some(KeyCode::Home),
++        "END" => Some(KeyCode::End),
++        _ => None,
++    }
++}
++
++pub(crate) fn snapshot_key() -> KeyCode {
++    let Ok(raw) = std::env::var(SNAPSHOT_KEY_ENV) else {
++        return KeyCode::F10;
++    };
++    let trimmed = raw.trim();
++    if trimmed.is_empty() {
++        return KeyCode::F10;
++    }
++    match parse_key(trimmed) {
++        Some(code) => code,
++        None => {
++            warn!("unknown {SNAPSHOT_KEY_ENV} value {trimmed:?}, using F10");
++            KeyCode::F10
++        }
++    }
++}
++
++#[derive(Resource)]
++pub(crate) struct SnapshotKey(pub(crate) KeyCode);
++
++impl Default for SnapshotKey {
++    fn default() -> Self {
++        Self(snapshot_key())
++    }
++}
++
++#[derive(Resource, Default)]
++pub(crate) struct ManualRequest {
++    pub(crate) pending: bool,
++}
++
++pub(crate) fn key(
++    keys: Res<ButtonInput<KeyCode>>,
++    bound: Res<SnapshotKey>,
++    mut request: ResMut<ManualRequest>,
++) {
++    if keys.just_pressed(bound.0) {
++        request.pending = true;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::fs;
++
++    use image::{ImageFormat, Rgb, RgbImage};
++
++    use super::*;
++
++    #[test]
++    fn synthetic_schedule_backoff_quiet_reset_events_and_deferral() {
++        let mut schedule = Schedule::new();
++        let s = Duration::from_secs;
++
++        schedule.observe_frame(s(5), 60.0);
++        assert!(!schedule.due(s(5), Trigger::Auto));
++        schedule.observe_frame(s(10), 60.0);
++        assert!(schedule.due(s(10), Trigger::Auto));
++
++        schedule.observe_frame(s(20), 60.0);
++        assert!(!schedule.due(s(20), Trigger::Auto));
++        schedule.observe_frame(s(30), 60.0);
++        assert!(schedule.due(s(30), Trigger::Auto));
++
++        schedule.observe_frame(s(69), 60.0);
++        assert!(!schedule.due(s(69), Trigger::Auto));
++        schedule.observe_frame(s(70), 60.0);
++        assert!(schedule.due(s(70), Trigger::Auto));
++
++        schedule.observe_frame(s(71), 16.0);
++        schedule.observe_frame(s(131), 16.0);
++        assert!(schedule.due(s(131), Trigger::Auto));
++        assert!(!schedule.due(s(140), Trigger::Auto));
++        assert!(schedule.due(s(141), Trigger::Auto));
++
++        schedule.observe_frame(s(151), 300.0);
++        assert!(!schedule.due(s(151), Trigger::Auto));
++        assert!(!schedule.due(s(180), Trigger::Auto));
++        assert!(schedule.due(s(181), Trigger::Auto));
++
++        schedule.observe_frame(s(200), 16.0);
++        assert!(schedule.due(s(200), Trigger::Event));
++        assert!(!schedule.due(s(204), Trigger::Event));
++        assert!(schedule.due(s(205), Trigger::Event));
++        schedule.observe_frame(s(211), 300.0);
++        assert!(!schedule.due(s(211), Trigger::Event));
++        assert!(schedule.due(s(225), Trigger::Event));
++
++        assert!(schedule.due(s(225), Trigger::Manual));
++    }
++
++    #[test]
++    fn synthetic_pair_paths_and_key_names_map_as_expected() {
++        assert_eq!(parse_key("F10"), Some(KeyCode::F10));
++        assert_eq!(parse_key("f9"), Some(KeyCode::F9));
++        assert_eq!(parse_key(" p "), Some(KeyCode::KeyP));
++        assert_eq!(parse_key("PrintScreen"), Some(KeyCode::PrintScreen));
++        assert_eq!(parse_key("NotAKey"), None);
++
++        let dir = Path::new("logs/snapshots/run-20261231-010203-7");
++        assert_eq!(pair_paths(dir, Trigger::Auto, "010203"), (dir.join("auto_010203.jpg"), dir.join("auto_010203.json")));
++        assert_eq!(pair_paths(dir, Trigger::Event, "010204"), (dir.join("event_010204.jpg"), dir.join("event_010204.json")));
++        assert_eq!(pair_paths(dir, Trigger::Manual, "010205"), (dir.join("manual_010205.png"), dir.join("manual_010205.json")));
++    }
++
++    #[test]
++    fn synthetic_jpeg_encode_downscales_to_capped_edge_and_decodes() {
++        let source = DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([40, 120, 200])));
++        let (bytes, size) = encode(source, false, JPEG_QUALITY, 2).unwrap();
++        assert_eq!(size, [2, 2]);
++        let decoded = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg).unwrap();
++        assert_eq!((decoded.width(), decoded.height()), (2, 2));
++    }
++
++    #[test]
++    fn synthetic_headless_writer_writes_paired_state_json_with_error() {
++        let root = std::env::temp_dir().join(format!("synthetic_snapshot_{}", files::unique()));
++        let dir = root.join("run-synthetic-1");
++        let mut marker = state::Marker::new("0.1.0", "synthetic-commit");
++        marker.values.frame = 42;
++        let writer = Writer::start(MAX_EDGE, JPEG_QUALITY).unwrap();
++        capture_headless(
++            &writer,
++            true,
++            Trigger::Manual,
++            &dir,
++            marker.document(),
++            Context { reason: Some("synthetic".into()), ..Context::default() },
++            "headless display: no viewport image",
++        );
++        drop(writer);
++
++        let files: Vec<PathBuf> = fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path()).collect();
++        assert_eq!(files.len(), 1);
++        assert_eq!(files[0].extension().and_then(|ext| ext.to_str()), Some("json"));
++        let parsed: Sidecar = serde_json::from_slice(&fs::read(&files[0]).unwrap()).unwrap();
++        assert_eq!(parsed.state.schema_version, 1);
++        assert_eq!(parsed.state.frame, 42);
++        assert_eq!(parsed.trigger, "manual");
++        assert_eq!(parsed.image_error.as_deref(), Some("headless display: no viewport image"));
++        assert!(parsed.image.is_none());
++        assert!(parsed.network.is_none());
++        fs::remove_dir_all(&root).unwrap();
++    }
++}
+diff --git a/crates/watchdog/garden_diagnostics/src/session.rs b/crates/watchdog/garden_diagnostics/src/session.rs
+index 0b1833825..67c085598 100644
+--- a/crates/watchdog/garden_diagnostics/src/session.rs
++++ b/crates/watchdog/garden_diagnostics/src/session.rs
+@@ -1,20 +1,24 @@
+ use std::path::Path;
++use std::sync::Arc;
+ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+ use std::thread::{self, JoinHandle};
+ use std::time::{Duration, Instant};
+ 
+ use bevy::app::App;
++use bevy::log::warn;
+ 
+-use crate::crash::{self, Record};
++use crate::crash::{self, Record, state};
+ use crate::files::Folders;
+ use crate::hub::Hub;
+ use crate::logging::Journal;
+-use crate::telemetry::Collector;
++use crate::privacy::{Consent, Tier};
++use crate::telemetry::{Collector, latency, performance, ring};
+ use crate::watchdog::Watch;
+-use crate::{DiagnosticsPlugin, clock};
++use crate::{DiagnosticsPlugin, clock, mods, report, retention};
+ 
+ const TICK: Duration = Duration::from_secs(1);
+ const ASLEEP: Duration = Duration::from_secs(5);
++const STATE_TICKS: u64 = 2;
+ const RECORD_TICKS: u64 = 5;
+ const SAMPLE_TICKS: u64 = 10;
+ const SNAPSHOT_TICKS: u64 = 600;
+@@ -26,12 +30,25 @@ pub struct Session {
+     failed: bool,
+ }
+ 
++fn relative_log_path(logs: &Path, path: &Path) -> String {
++    path.strip_prefix(logs).unwrap_or(path).to_string_lossy().into_owned()
++}
++
+ pub fn start(settings: &Path, interactive: bool, native_failure: Option<&str>) -> Session {
+     let folders = Folders::beside(settings);
++    let consent = Consent::load(&folders.consent);
++    let local_enabled = consent.as_ref().is_some_and(|consent| consent.tier != Tier::Off);
++    let telemetry_enabled = consent.as_ref().is_some_and(Consent::allows_telemetry);
+     let journal = Journal::open(&folders.logs)
+         .map_err(|error| eprintln!("no log file in {}: {error}", folders.logs.display()))
+         .ok();
+-    let hub = Hub::new(folders, journal, interactive);
++    let mut hub = Hub::new(folders, journal, interactive);
++    hub.set_consent(local_enabled, telemetry_enabled);
++    if telemetry_enabled {
++        let config = latency::load_config(&hub.folders);
++        let probe = latency::LatencyProbe::start(&hub.folders, true, config).map(Arc::new);
++        hub.set_latency(probe);
++    }
+     crash::install_panic_hook(hub.clone());
+     if let Some(error) = native_failure {
+         let reason = format!("native crashes will not be caught: {error}");
+@@ -49,6 +66,15 @@ pub fn start(settings: &Path, interactive: bool, native_failure: Option<&str>) -
+             crash::collect_previous(&shared);
+             crash::describe_machine(&shared);
+             record.write(&shared);
++            let state_dir = shared.folders.logs.join("state");
++            let mut marker = state::Marker::new(report::VERSION, report::COMMIT);
++            if shared.local_enabled {
++                retention::prune(&shared.folders);
++                marker.write(&state_dir, true);
++            }
++            let mut mods_written = false;
++            let mut ring_seq = 0_u32;
++            let mut last_errors = shared.journal.as_ref().map_or(0, Journal::error_count);
+             let mut watch = Watch::default();
+             let mut collector = Collector::new(&shared);
+             let (mut ticks, mut last) = (0_u64, Instant::now());
+@@ -58,11 +84,65 @@ pub fn start(settings: &Path, interactive: bool, native_failure: Option<&str>) -
+                 }
+                 last = Instant::now();
+                 ticks += 1;
++                if shared.local_enabled && !mods_written {
++                    let facts = shared.facts();
++                    if !facts.load_order.is_empty() {
++                        mods::write(&shared.folders, &facts.load_order);
++                        mods_written = true;
++                    }
++                }
+                 let changed = watch.check(&shared);
++                let stalled = watch.stalled();
+                 if changed || ticks % RECORD_TICKS == 0 {
+-                    record.stalled = watch.stalled();
++                    record.stalled = stalled.clone();
+                     record.write(&shared);
+                 }
++                let current_errors = shared.journal.as_ref().map_or(0, Journal::error_count);
++                let new_error = current_errors > last_errors;
++                last_errors = current_errors;
++                if shared.telemetry_enabled {
++                    let (dumps, entries) = shared.take_ring_dumps(new_error);
++                    for kind in dumps {
++                        ring_seq = ring_seq.saturating_add(1);
++                        match ring::write_dump(&shared.folders, true, kind, ring_seq, &entries) {
++                            Ok(Some(path)) => {
++                                let rel = relative_log_path(&shared.folders.logs, &path);
++                                marker.ring_dump(Some(rel.clone()));
++                                shared.set_last_ring_dump(rel);
++                            }
++                            Ok(None) => {}
++                            Err(error) => warn!("ring dump could not be written: {error}"),
++                        }
++                    }
++                }
++                if shared.local_enabled {
++                    if changed && stalled.is_some() {
++                        let freeze_dump = if shared.telemetry_enabled {
++                            ring_seq = ring_seq.saturating_add(1);
++                            let entries = shared.ring_snapshot();
++                            match ring::write_dump(&shared.folders, true, ring::DumpKind::Freeze, ring_seq, &entries) {
++                                Ok(Some(path)) => Some(relative_log_path(&shared.folders.logs, &path)),
++                                Ok(None) => None,
++                                Err(error) => {
++                                    warn!("freeze ring dump could not be written: {error}");
++                                    None
++                                }
++                            }
++                        } else {
++                            None
++                        };
++                        marker.update(shared.state_values());
++                        marker.frozen(true);
++                        marker.clean_exit(false);
++                        marker.freeze_dump(freeze_dump);
++                        marker.write(&state_dir, true);
++                    } else if ticks % STATE_TICKS == 0 {
++                        marker.update(shared.state_values());
++                        marker.frozen(stalled.is_some());
++                        marker.clean_exit(false);
++                        marker.write(&state_dir, true);
++                    }
++                }
+                 if ticks % SAMPLE_TICKS == 0 {
+                     collector.sample(&shared);
+                 }
+@@ -73,6 +153,26 @@ pub fn start(settings: &Path, interactive: bool, native_failure: Option<&str>) -
+                 }
+             }
+             collector.snapshot(&shared);
++            if shared.local_enabled {
++                marker.update(shared.state_values());
++                marker.frozen(false);
++                marker.clean_exit(shared.is_clean_exit());
++                marker.write(&state_dir, true);
++            }
++            if shared.telemetry_enabled {
++                let ping = shared.latency_stats().and_then(|stats| {
++                    (stats.samples > 0).then_some(performance::PingSummary {
++                        latest_ms: stats.latest_ms,
++                        avg_ms: stats.avg_ms,
++                        max_ms: stats.max_ms,
++                        failures: stats.failures,
++                    })
++                });
++                let summary = shared.performance_summary(ping);
++                if let Err(error) = performance::write_summary(&shared.folders, true, &summary) {
++                    warn!("performance summary could not be written: {error}");
++                }
++            }
+         })
+         .map_err(|error| eprintln!("no watchdog: {error}"))
+         .ok();
+@@ -104,6 +204,9 @@ impl Session {
+ 
+ impl Drop for Session {
+     fn drop(&mut self) {
++        if self.failed || thread::panicking() {
++            self.hub.mark_unclean();
++        }
+         if self.stop.send(()).is_err() {
+             eprintln!("the watchdog had already stopped");
+         }
+@@ -112,6 +215,9 @@ impl Drop for Session {
+         {
+             eprintln!("the watchdog thread failed");
+         }
++        if let Some(probe) = &self.hub.latency {
++            probe.stop();
++        }
+         if !self.failed && !thread::panicking() {
+             crash::close_record(&self.hub.folders);
+         }
+diff --git a/crates/watchdog/garden_diagnostics/src/telemetry/latency.rs b/crates/watchdog/garden_diagnostics/src/telemetry/latency.rs
+new file mode 100644
+index 000000000..132b198b7
+--- /dev/null
++++ b/crates/watchdog/garden_diagnostics/src/telemetry/latency.rs
+@@ -0,0 +1,431 @@
++use std::collections::BTreeMap;
++use std::fs::{self, OpenOptions};
++use std::io::{self, Write};
++use std::net::{TcpStream, ToSocketAddrs};
++use std::path::{Path, PathBuf};
++use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
++use std::sync::{Arc, Mutex, PoisonError};
++use std::thread::{self, JoinHandle};
++use std::time::{Duration, Instant};
++
++use bevy::log::warn;
++use serde::{Deserialize, Serialize};
++
++use crate::clock;
++use crate::files::Folders;
++
++pub(crate) const ENVIRONMENT: &str = "GARDEN_LATENCY_TARGETS";
++pub(crate) const SCHEMA_VERSION: u32 = 1;
++pub(crate) const MAX_TARGETS: usize = 8;
++pub(crate) const MAX_TARGET_LEN: usize = 256;
++pub(crate) const DEFAULT_INTERVAL_SECS: u64 = 15;
++pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 1500;
++pub(crate) const DEFAULT_WARN_MS: u32 = 200;
++pub(crate) const ALERT_COOLDOWN_SECS: u64 = 60;
++
++const MIN_INTERVAL_SECS: u64 = 1;
++const MIN_TIMEOUT_MS: u64 = 50;
++
++#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
++#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
++pub(crate) struct ProbeConfig {
++    pub(crate) targets: Vec<String>,
++    pub(crate) interval_seconds: u64,
++    pub(crate) timeout_ms: u64,
++    pub(crate) warn_ms: u32,
++}
++
++impl Default for ProbeConfig {
++    fn default() -> Self {
++        Self {
++            targets: Vec::new(),
++            interval_seconds: DEFAULT_INTERVAL_SECS,
++            timeout_ms: DEFAULT_TIMEOUT_MS,
++            warn_ms: DEFAULT_WARN_MS,
++        }
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub(crate) struct TargetResult {
++    pub(crate) target: String,
++    pub(crate) ms: Option<u32>,
++    pub(crate) ok: bool,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub(crate) struct ProbeRound {
++    pub(crate) schema_version: u32,
++    pub(crate) utc: String,
++    pub(crate) results: Vec<TargetResult>,
++}
++
++impl ProbeRound {
++    pub(crate) fn new(utc: String, results: Vec<TargetResult>) -> Self {
++        Self { schema_version: SCHEMA_VERSION, utc, results }
++    }
++}
++
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub(crate) struct Latest {
++    pub(crate) ms: Option<u32>,
++    pub(crate) target: Option<String>,
++    pub(crate) utc: Option<String>,
++}
++
++#[derive(Debug, Clone, Default, PartialEq)]
++pub(crate) struct Stats {
++    pub(crate) latest_ms: Option<u32>,
++    pub(crate) avg_ms: Option<f32>,
++    pub(crate) max_ms: Option<u32>,
++    pub(crate) failures: u64,
++    pub(crate) samples: u64,
++}
++
++#[derive(Debug, Default)]
++struct ProbeState {
++    latest: Latest,
++    samples: u64,
++    failures: u64,
++    ok_samples: u64,
++    ok_ms_sum: u64,
++    max_ms: Option<u32>,
++}
++
++impl ProbeState {
++    fn record(&mut self, utc: &str, result: &TargetResult) {
++        self.samples += 1;
++        if result.ok
++            && let Some(ms) = result.ms
++        {
++            self.ok_samples += 1;
++            self.ok_ms_sum = self.ok_ms_sum.saturating_add(u64::from(ms));
++            self.max_ms = Some(self.max_ms.map_or(ms, |current| current.max(ms)));
++            self.latest = Latest { ms: Some(ms), target: Some(result.target.clone()), utc: Some(utc.to_owned()) };
++        } else {
++            self.failures += 1;
++        }
++    }
++
++    fn stats(&self) -> Stats {
++        let avg_ms = (self.ok_samples > 0)
++            .then(|| ((self.ok_ms_sum as f64 / self.ok_samples as f64 * 10.0).round() / 10.0) as f32);
++        Stats { latest_ms: self.latest.ms, avg_ms, max_ms: self.max_ms, failures: self.failures, samples: self.samples }
++    }
++}
++
++#[derive(Debug)]
++struct AlertCooldown {
++    warn_ms: u32,
++    cooldown: Duration,
++    last_alert: BTreeMap<String, Instant>,
++}
++
++impl AlertCooldown {
++    fn new(warn_ms: u32, cooldown: Duration) -> Self {
++        Self { warn_ms, cooldown, last_alert: BTreeMap::new() }
++    }
++
++    fn evaluate(&mut self, now: Instant, result: &TargetResult) -> Option<String> {
++        let message = if !result.ok {
++            format!("latency probe failed for {}", result.target)
++        } else if let Some(ms) = result.ms
++            && ms > self.warn_ms
++        {
++            format!("latency probe high for {}: {ms} ms > {} ms", result.target, self.warn_ms)
++        } else {
++            return None;
++        };
++        if self.last_alert.get(&result.target).is_some_and(|last| now.saturating_duration_since(*last) < self.cooldown) {
++            return None;
++        }
++        self.last_alert.insert(result.target.clone(), now);
++        Some(message)
++    }
++}
++
++pub(crate) fn config_path(folders: &Folders) -> PathBuf {
++    folders.event_choice.with_file_name("network.json")
++}
++
++fn validate_target(raw: &str) -> Result<String, String> {
++    let trimmed = raw.trim();
++    if trimmed.is_empty() {
++        return Err("empty latency target".to_owned());
++    }
++    if trimmed.len() > MAX_TARGET_LEN {
++        return Err(format!("latency target exceeds {MAX_TARGET_LEN} bytes"));
++    }
++    if trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
++        return Err(format!("{trimmed:?} contains whitespace or control characters"));
++    }
++    let Some((host, port)) = trimmed.rsplit_once(':') else {
++        return Err(format!("{trimmed:?} must be formatted as host:port"));
++    };
++    if host.is_empty() {
++        return Err(format!("{trimmed:?} is missing a host"));
++    }
++    match port.parse::<u16>() {
++        Ok(0) => Err(format!("{trimmed:?} must use a non-zero port")),
++        Ok(_) => Ok(trimmed.to_owned()),
++        Err(_) => Err(format!("{trimmed:?} has an invalid port")),
++    }
++}
++
++fn sanitize_targets(raw: impl IntoIterator<Item = String>) -> (Vec<String>, Vec<String>) {
++    let mut valid = Vec::new();
++    let mut problems = Vec::new();
++    for entry in raw {
++        if entry.trim().is_empty() {
++            continue;
++        }
++        match validate_target(&entry) {
++            Ok(target) if valid.contains(&target) => {}
++            Ok(target) if valid.len() >= MAX_TARGETS => {
++                problems.push(format!("ignoring latency target {target:?}: limit is {MAX_TARGETS}"));
++            }
++            Ok(target) => valid.push(target),
++            Err(problem) => problems.push(problem),
++        }
++    }
++    (valid, problems)
++}
++
++pub(crate) fn parse_config(json: Option<&str>, env_list: Option<&str>) -> (ProbeConfig, Vec<String>) {
++    let mut problems = Vec::new();
++    let mut config = match json {
++        Some(text) => serde_json::from_str::<ProbeConfig>(text).unwrap_or_else(|error| {
++            problems.push(format!("network.json could not be parsed: {error}"));
++            ProbeConfig::default()
++        }),
++        None => ProbeConfig::default(),
++    };
++    let mut combined = config.targets;
++    if let Some(list) = env_list {
++        combined.extend(list.split(',').map(str::to_owned));
++    }
++    let (targets, target_problems) = sanitize_targets(combined);
++    problems.extend(target_problems);
++    config.targets = targets;
++    config.interval_seconds = config.interval_seconds.max(MIN_INTERVAL_SECS);
++    config.timeout_ms = config.timeout_ms.max(MIN_TIMEOUT_MS);
++    (config, problems)
++}
++
++pub(crate) fn load_config(folders: &Folders) -> ProbeConfig {
++    let path = config_path(folders);
++    let json = match fs::read_to_string(&path) {
++        Ok(text) => Some(text),
++        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
++        Err(error) => {
++            warn!("{} could not be read: {error}", path.display());
++            None
++        }
++    };
++    let env_list = std::env::var(ENVIRONMENT).ok();
++    let (config, problems) = parse_config(json.as_deref(), env_list.as_deref());
++    for problem in problems {
++        warn!("{problem}");
++    }
++    config
++}
++
++pub(crate) struct LatencyProbe {
++    shared: Arc<Mutex<ProbeState>>,
++    stop: Mutex<Option<Sender<()>>>,
++    worker: Mutex<Option<JoinHandle<()>>>,
++}
++
++impl LatencyProbe {
++    pub(crate) fn start(folders: &Folders, enabled: bool, mut config: ProbeConfig) -> Option<Self> {
++        if !enabled {
++            return None;
++        }
++        let (targets, problems) = sanitize_targets(config.targets);
++        for problem in problems {
++            warn!("{problem}");
++        }
++        config.targets = targets;
++        config.interval_seconds = config.interval_seconds.max(MIN_INTERVAL_SECS);
++        config.timeout_ms = config.timeout_ms.max(MIN_TIMEOUT_MS);
++        if config.targets.is_empty() {
++            warn!("latency probe not started: no targets configured");
++            return None;
++        }
++        let shared = Arc::new(Mutex::new(ProbeState::default()));
++        let worker_state = Arc::clone(&shared);
++        let log_path = folders.logs.join("network.jsonl");
++        let (stop, stopped) = mpsc::channel();
++        let worker = thread::Builder::new().name("latency-probe".into()).spawn(move || {
++            probe_loop(&log_path, &config, &worker_state, &stopped);
++        });
++        match worker {
++            Ok(worker) => Some(Self { shared, stop: Mutex::new(Some(stop)), worker: Mutex::new(Some(worker)) }),
++            Err(error) => {
++                warn!("latency probe thread could not start: {error}");
++                None
++            }
++        }
++    }
++
++    pub(crate) fn latest(&self) -> Latest {
++        self.shared.lock().unwrap_or_else(PoisonError::into_inner).latest.clone()
++    }
++
++    pub(crate) fn stats(&self) -> Stats {
++        self.shared.lock().unwrap_or_else(PoisonError::into_inner).stats()
++    }
++
++    pub(crate) fn stop(&self) {
++        if let Some(stop) = self.stop.lock().unwrap_or_else(PoisonError::into_inner).take() {
++            let _ = stop.send(());
++        }
++        if let Some(worker) = self.worker.lock().unwrap_or_else(PoisonError::into_inner).take()
++            && worker.join().is_err()
++        {
++            warn!("latency probe thread panicked");
++        }
++    }
++}
++
++impl Drop for LatencyProbe {
++    fn drop(&mut self) {
++        self.stop();
++    }
++}
++
++fn should_stop(stopped: &Receiver<()>) -> bool {
++    matches!(stopped.try_recv(), Ok(()) | Err(TryRecvError::Disconnected))
++}
++
++fn probe_target(target: &str, timeout: Duration) -> TargetResult {
++    let started = Instant::now();
++    let resolved = target.to_socket_addrs().ok().and_then(|mut addrs| addrs.next());
++    let ok = resolved.is_some_and(|addr| TcpStream::connect_timeout(&addr, timeout).is_ok());
++    let elapsed_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
++    TargetResult { target: target.to_owned(), ms: ok.then_some(elapsed_ms), ok }
++}
++
++fn append_round(path: &Path, round: &ProbeRound) -> io::Result<()> {
++    if let Some(parent) = path.parent() {
++        fs::create_dir_all(parent)?;
++    }
++    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
++    writeln!(file, "{}", serde_json::to_string(round)?)?;
++    file.flush()
++}
++
++fn probe_loop(log_path: &Path, config: &ProbeConfig, shared: &Mutex<ProbeState>, stopped: &Receiver<()>) {
++    let interval = Duration::from_secs(config.interval_seconds);
++    let timeout = Duration::from_millis(config.timeout_ms);
++    let mut alerts = AlertCooldown::new(config.warn_ms, Duration::from_secs(ALERT_COOLDOWN_SECS));
++    loop {
++        let mut results = Vec::with_capacity(config.targets.len());
++        let utc = clock::now().iso();
++        for target in &config.targets {
++            if should_stop(stopped) {
++                return;
++            }
++            let result = probe_target(target, timeout);
++            if let Some(warning) = alerts.evaluate(Instant::now(), &result) {
++                warn!("{warning}");
++            }
++            shared.lock().unwrap_or_else(PoisonError::into_inner).record(&utc, &result);
++            results.push(result);
++        }
++        if !results.is_empty()
++            && let Err(error) = append_round(log_path, &ProbeRound::new(utc, results))
++        {
++            warn!("network latency log failed: {error}");
++        }
++        match stopped.recv_timeout(interval) {
++            Err(RecvTimeoutError::Timeout) => {}
++            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::time::{Duration, Instant};
++
++    use serde_json::Value;
++
++    use super::*;
++    use crate::files::{self, Folders};
++
++    #[test]
++    fn synthetic_config_defaults_to_no_targets_and_merges_json_and_env() {
++        let (empty, problems) = parse_config(None, None);
++        assert!(empty.targets.is_empty() && problems.is_empty());
++        assert_eq!(
++            (empty.interval_seconds, empty.timeout_ms, empty.warn_ms),
++            (DEFAULT_INTERVAL_SECS, DEFAULT_TIMEOUT_MS, DEFAULT_WARN_MS)
++        );
++
++        let json = r#"{"targets":["1.1.1.1:53","bad-target"],"intervalSeconds":20,"timeoutMs":1200,"warnMs":150}"#;
++        let (config, problems) = parse_config(Some(json), Some("1.1.1.1:53,8.8.8.8:53,game.example:27015"));
++        assert_eq!(config.targets, vec!["1.1.1.1:53", "8.8.8.8:53", "game.example:27015"]);
++        assert_eq!((config.interval_seconds, config.timeout_ms, config.warn_ms, problems.len()), (20, 1200, 150, 1));
++    }
++
++    #[test]
++    fn synthetic_config_bounds_target_count_and_length() {
++        let many: Vec<String> = (1..=12).map(|index| format!("10.0.0.{index}:53")).collect();
++        let (config, problems) = parse_config(None, Some(&many.join(",")));
++        assert_eq!((config.targets.len(), problems.len()), (MAX_TARGETS, 4));
++
++        let too_long = format!("{}:53", "a".repeat(300));
++        let (config, problems) = parse_config(None, Some(&too_long));
++        assert!(config.targets.is_empty() && problems.len() == 1);
++    }
++
++    #[test]
++    fn synthetic_alert_cooldown_tracks_thresholds_and_failures_per_target() {
++        let mut cooldown = AlertCooldown::new(200, Duration::from_secs(60));
++        let start = Instant::now();
++        let ok_fast = TargetResult { target: "1.1.1.1:53".to_owned(), ms: Some(25), ok: true };
++        let ok_slow = TargetResult { target: "1.1.1.1:53".to_owned(), ms: Some(250), ok: true };
++        let failed = TargetResult { target: "8.8.8.8:53".to_owned(), ms: None, ok: false };
++
++        assert!(cooldown.evaluate(start, &ok_fast).is_none());
++        assert!(cooldown.evaluate(start, &ok_slow).is_some());
++        assert!(cooldown.evaluate(start + Duration::from_secs(30), &ok_slow).is_none());
++        assert!(cooldown.evaluate(start + Duration::from_secs(30), &failed).is_some());
++        assert!(cooldown.evaluate(start + Duration::from_secs(45), &failed).is_none());
++        assert!(cooldown.evaluate(start + Duration::from_secs(60), &ok_slow).is_some());
++        assert!(cooldown.evaluate(start + Duration::from_secs(90), &failed).is_some());
++    }
++
++    #[test]
++    fn synthetic_round_jsonl_shape_and_disabled_start() {
++        let root = std::env::temp_dir().join(format!("synthetic_latency_{}", files::unique()));
++        let folders = Folders::beside(&root.join("settings.json"));
++        let config = ProbeConfig { targets: vec!["1.1.1.1:53".to_owned()], ..ProbeConfig::default() };
++        assert!(LatencyProbe::start(&folders, false, config).is_none());
++        assert!(LatencyProbe::start(&folders, true, ProbeConfig::default()).is_none());
++
++        let round = ProbeRound::new(
++            "2026-12-31T00:00:15Z".to_owned(),
++            vec![
++                TargetResult { target: "1.1.1.1:53".to_owned(), ms: Some(12), ok: true },
++                TargetResult { target: "127.0.0.1:1".to_owned(), ms: None, ok: false },
++            ],
++        );
++        let path = folders.logs.join("network.jsonl");
++        append_round(&path, &round).unwrap();
++
++        let line: Value = serde_json::from_str(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
++        assert_eq!(line["schema_version"], 1);
++        assert_eq!(line["utc"], "2026-12-31T00:00:15Z");
++        let results = line["results"].as_array().unwrap();
++        assert_eq!(results.len(), 2);
++        assert_eq!(results[0]["target"], "1.1.1.1:53");
++        assert_eq!(results[0]["ms"], 12);
++        assert_eq!(results[0]["ok"], true);
++        assert_eq!(results[1]["ok"], false);
++        assert!(results[1]["ms"].is_null());
++
++        std::fs::remove_dir_all(&root).unwrap();
++    }
++}
+diff --git a/crates/watchdog/garden_diagnostics/src/telemetry/mod.rs b/crates/watchdog/garden_diagnostics/src/telemetry/mod.rs
+index a157921b4..b8e9ea045 100644
+--- a/crates/watchdog/garden_diagnostics/src/telemetry/mod.rs
++++ b/crates/watchdog/garden_diagnostics/src/telemetry/mod.rs
+@@ -1,12 +1,19 @@
+ mod histogram;
+ mod incidents;
++pub(crate) mod latency;
++pub(crate) mod performance;
++pub(crate) mod ring;
+ mod spool;
+ 
+-use std::sync::{Arc, Mutex};
++use std::sync::{Arc, Mutex, PoisonError};
++use std::time::Duration;
+ 
+ use bevy::log::warn;
+ use bevy::prelude::*;
+ use bevy::time::Real;
++use bevy::time::common_conditions::on_real_timer;
++use garden_core::{BugReportOpen, Npc};
++use garden_state::{GameState, PlayMode};
+ use serde_json::{Value, json};
+ use sysinfo::{Pid, ProcessesToUpdate, System};
+ 
+@@ -16,17 +23,44 @@ pub(crate) use incidents::Tally;
+ use incidents::{ATTEMPTED, Reported, SUCCEEDED};
+ 
+ use crate::facts::Facts;
++use crate::frame_rate;
+ use crate::hub::Hub;
++use crate::input::InputRing;
+ use crate::privacy::Consent;
+ use crate::{clock, report, send};
+ 
+ const EVENT_NAME: &str = "session-window";
++const RING_EVERY: Duration = Duration::from_secs(1);
++const PERF_EVERY: Duration = Duration::from_secs(performance::SAMPLE_INTERVAL_SECS as u64);
++const HITCH_DUMP_COOLDOWN: Duration = Duration::from_secs(5);
++
++#[derive(Resource, Default)]
++struct PerfMonitor {
++    writer: Option<performance::PerformanceWriter>,
++    was_playing: bool,
++    frame: u64,
++    last_frame_ms: f32,
++    last_hitch_dump: Option<Duration>,
++}
+ 
+ pub(crate) struct TelemetryPlugin;
+ 
+ impl Plugin for TelemetryPlugin {
+     fn build(&self, app: &mut App) {
+-        app.add_systems(Last, record_frame);
++        let writer = app
++            .world()
++            .get_resource::<Hub>()
++            .and_then(|hub| performance::PerformanceWriter::start(&hub.folders, hub.telemetry_enabled));
++        app.insert_resource(PerfMonitor { writer, ..PerfMonitor::default() }).add_systems(
++            Last,
++            (
++                record_frame,
++                track_performance,
++                sample_ring.run_if(on_real_timer(RING_EVERY)),
++                flush_performance.run_if(on_real_timer(PERF_EVERY)),
++            )
++                .chain(),
++        );
+     }
+ }
+ 
+@@ -36,6 +70,90 @@ fn record_frame(hub: Res<Hub>, time: Res<Time<Real>>) {
+     }
+ }
+ 
++fn track_performance(
++    hub: Res<Hub>,
++    time: Res<Time<Real>>,
++    clock: Res<Time<Virtual>>,
++    state: Option<Res<State<GameState>>>,
++    mode: Option<Res<State<PlayMode>>>,
++    report: Option<Res<BugReportOpen>>,
++    mut monitor: ResMut<PerfMonitor>,
++) {
++    let ms = time.delta_secs() * 1000.0;
++    monitor.frame += 1;
++    monitor.last_frame_ms = ms;
++    let fps = if ms > 0.0 { 1000.0 / ms } else { 0.0 };
++    hub.publish_frame(monitor.frame, fps, ms);
++    let playing = frame_rate::is_playing(&clock, state.as_deref(), mode.as_deref(), report.as_deref());
++    if playing && monitor.was_playing && ms > 0.0 && hub.telemetry_enabled {
++        let frames = hub.record_perf_frame(ms);
++        if frames > performance::WARMUP_FRAMES && ms > performance::HITCH_THRESHOLD_MS {
++            let now = time.elapsed();
++            let ready = monitor
++                .last_hitch_dump
++                .is_none_or(|prev| now.saturating_sub(prev) >= HITCH_DUMP_COOLDOWN);
++            if ready {
++                monitor.last_hitch_dump = Some(now);
++                hub.request_ring_dump(ring::DumpKind::Event);
++            }
++        }
++    }
++    monitor.was_playing = playing;
++}
++
++fn sample_ring(
++    hub: Res<Hub>,
++    monitor: Res<PerfMonitor>,
++    input_ring: Option<Res<InputRing>>,
++    npcs: Query<(), With<Npc>>,
++) {
++    if !hub.local_enabled && !hub.telemetry_enabled {
++        return;
++    }
++    let npc_count = Some(npcs.iter().count());
++    let last_input = input_ring.and_then(|ring| {
++        ring.0.lock().unwrap_or_else(PoisonError::into_inner).entries().pop().map(|entry| entry.name)
++    });
++    hub.publish_scene(last_input, npc_count);
++    if !hub.telemetry_enabled {
++        return;
++    }
++    let facts = hub.facts();
++    let frame_ms = monitor.last_frame_ms;
++    let fps = if frame_ms > 0.0 { 1000.0 / frame_ms } else { 0.0 };
++    hub.push_ring_sample(ring::Sample {
++        utc: String::new(),
++        fps,
++        frame_ms,
++        vram_mb: hub.gpu.allocated_mb(),
++        ram_mb: hub.ram_mb(),
++        position: facts.position,
++        cell: facts.cell,
++        npc_count: npc_count.and_then(|count| u32::try_from(count).ok()),
++        ping_ms: hub.latency_latest().and_then(|latest| latest.ms),
++    });
++}
++
++fn flush_performance(hub: Res<Hub>, monitor: Res<PerfMonitor>) {
++    if !hub.telemetry_enabled {
++        return;
++    }
++    let Some(writer) = &monitor.writer else {
++        return;
++    };
++    let context = performance::WindowContext {
++        utc: String::new(),
++        memory_static_mb: None,
++        ram_mb: hub.ram_mb(),
++        vram_mb: hub.gpu.allocated_mb(),
++        cell: hub.facts().cell,
++        ping_ms: hub.latency_latest().and_then(|latest| latest.ms),
++    };
++    if let Some(sample) = hub.take_perf_window(context) {
++        writer.record(sample);
++    }
++}
++
+ fn batch(mut event: Value, install: &str, session: &str, facts: &Facts) -> Value {
+     event["name"] = json!(EVENT_NAME);
+     json!({
+@@ -151,6 +269,7 @@ impl Collector {
+             return;
+         };
+         self.ram_mb.add(used);
++        hub.set_ram_mb(used);
+     }
+ 
+     pub(crate) fn snapshot(&mut self, hub: &Hub) -> Option<Consent> {
+diff --git a/crates/watchdog/garden_diagnostics/src/telemetry/performance.rs b/crates/watchdog/garden_diagnostics/src/telemetry/performance.rs
+new file mode 100644
+index 000000000..250a6db3b
+--- /dev/null
++++ b/crates/watchdog/garden_diagnostics/src/telemetry/performance.rs
+@@ -0,0 +1,559 @@
++use std::fs::{self, OpenOptions};
++use std::io::{self, BufWriter, Write};
++use std::path::{Path, PathBuf};
++use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
++use std::sync::{Mutex, PoisonError};
++use std::thread::{self, JoinHandle};
++use std::time::{Duration, Instant};
++
++use bevy::log::warn;
++use serde::{Deserialize, Serialize};
++
++use crate::clock;
++use crate::files::{self, Folders};
++
++pub(crate) const SCHEMA_VERSION: u32 = 1;
++pub(crate) const SAMPLE_INTERVAL_SECS: f32 = 5.0;
++pub(crate) const HITCH_THRESHOLD_MS: f32 = 50.0;
++pub(crate) const WARMUP_FRAMES: u64 = 5;
++pub(crate) const MEMORY_WARN_RAM_MB: u64 = 8192;
++pub(crate) const MEMORY_WARN_VRAM_MB: u64 = 0;
++pub(crate) const MEMORY_ALERT_COOLDOWN_SECS: u64 = 60;
++
++const BUCKET_MS: f32 = 0.5;
++const BUCKET_COUNT: usize = 500;
++const OVERFLOW_BUCKET: usize = BUCKET_COUNT;
++const CHANNEL_CAPACITY: usize = 64;
++
++#[derive(Debug, Clone)]
++struct FrameHistogram {
++    bins: [u32; BUCKET_COUNT + 1],
++}
++
++impl Default for FrameHistogram {
++    fn default() -> Self {
++        Self { bins: [0; BUCKET_COUNT + 1] }
++    }
++}
++
++impl FrameHistogram {
++    fn record(&mut self, frame_ms: f32) {
++        let index = ((frame_ms / BUCKET_MS) as usize).min(OVERFLOW_BUCKET);
++        self.bins[index] = self.bins[index].saturating_add(1);
++    }
++
++    fn clear(&mut self) {
++        self.bins.fill(0);
++    }
++
++    fn percentile_ms(&self, frames: u64, worst_ms: f32, share: f64) -> f32 {
++        if frames == 0 {
++            return 0.0;
++        }
++        let target = share * frames as f64;
++        let mut cumulative: u64 = 0;
++        for (index, &count) in self.bins.iter().enumerate() {
++            cumulative += u64::from(count);
++            if cumulative as f64 >= target {
++                if index >= OVERFLOW_BUCKET {
++                    return worst_ms;
++                }
++                return (index + 1) as f32 * BUCKET_MS;
++            }
++        }
++        worst_ms
++    }
++}
++
++#[derive(Debug, Default)]
++struct FrameSpan {
++    frames: u64,
++    total_ms: f64,
++    max_ms: f32,
++    hitches_50: u64,
++    hitches_250: u64,
++    hitches_1000: u64,
++    histogram: FrameHistogram,
++}
++
++impl FrameSpan {
++    fn record(&mut self, frame_ms: f32) {
++        self.frames += 1;
++        self.total_ms += f64::from(frame_ms);
++        self.max_ms = self.max_ms.max(frame_ms);
++        if frame_ms > 50.0 {
++            self.hitches_50 += 1;
++        }
++        if frame_ms > 250.0 {
++            self.hitches_250 += 1;
++        }
++        if frame_ms > 1000.0 {
++            self.hitches_1000 += 1;
++        }
++        self.histogram.record(frame_ms);
++    }
++
++    fn reset(&mut self) {
++        self.frames = 0;
++        self.total_ms = 0.0;
++        self.max_ms = 0.0;
++        self.hitches_50 = 0;
++        self.hitches_250 = 0;
++        self.hitches_1000 = 0;
++        self.histogram.clear();
++    }
++
++    fn p99_ms(&self) -> f32 {
++        self.histogram.percentile_ms(self.frames, self.max_ms, 0.99)
++    }
++}
++
++#[derive(Debug, Clone, Default)]
++pub(crate) struct WindowContext {
++    pub(crate) utc: String,
++    pub(crate) memory_static_mb: Option<u64>,
++    pub(crate) ram_mb: Option<u64>,
++    pub(crate) vram_mb: Option<u64>,
++    pub(crate) cell: String,
++    pub(crate) ping_ms: Option<u32>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub(crate) struct PerfSample {
++    pub(crate) schema_version: u32,
++    pub(crate) utc: String,
++    pub(crate) avg_fps: f32,
++    pub(crate) min_fps: f32,
++    pub(crate) frame_time_avg_ms: f32,
++    pub(crate) frame_time_max_ms: f32,
++    pub(crate) fps_1pct_low: f32,
++    pub(crate) frame_time_p99_ms: f32,
++    pub(crate) hitches_50: u64,
++    pub(crate) hitches_250: u64,
++    pub(crate) hitches_1000: u64,
++    pub(crate) memory_static_mb: Option<u64>,
++    pub(crate) ram_mb: Option<u64>,
++    pub(crate) vram_mb: Option<u64>,
++    pub(crate) peak_ram_mb: u64,
++    pub(crate) peak_vram_mb: u64,
++    pub(crate) cell: String,
++    pub(crate) ping_ms: Option<u32>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub(crate) struct PingSummary {
++    pub(crate) latest_ms: Option<u32>,
++    pub(crate) avg_ms: Option<f32>,
++    pub(crate) max_ms: Option<u32>,
++    pub(crate) failures: u64,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub(crate) struct Summary {
++    pub(crate) schema_version: u32,
++    pub(crate) session_seconds: f32,
++    pub(crate) avg_fps: f32,
++    pub(crate) fps_1pct_low: f32,
++    pub(crate) min_fps: f32,
++    pub(crate) frame_time_p99_ms: f32,
++    pub(crate) frame_time_worst_ms: f32,
++    pub(crate) hitches_50: u64,
++    pub(crate) hitches_250: u64,
++    pub(crate) hitches_1000: u64,
++    pub(crate) frame_hitch_events: u64,
++    pub(crate) peak_ram_mb: u64,
++    pub(crate) peak_vram_mb: u64,
++    pub(crate) ping_ms: Option<PingSummary>,
++}
++
++#[derive(Debug, Default)]
++pub(crate) struct PerformanceTracker {
++    session: FrameSpan,
++    window: FrameSpan,
++    frame_hitch_events: u64,
++    peak_ram_mb: u64,
++    peak_vram_mb: u64,
++}
++
++fn round1(value: f64) -> f32 {
++    ((value * 10.0).round() / 10.0) as f32
++}
++
++fn round2(value: f64) -> f32 {
++    ((value * 100.0).round() / 100.0) as f32
++}
++
++fn fps_from_ms(ms: f32) -> f32 {
++    if ms <= 0.0 { 0.0 } else { round1(1000.0 / f64::from(ms).max(1e-3)) }
++}
++
++impl PerformanceTracker {
++    pub(crate) fn new() -> Self {
++        Self::default()
++    }
++
++    pub(crate) fn record_frame(&mut self, frame_ms: f32) {
++        if !frame_ms.is_finite() || frame_ms <= 0.0 {
++            return;
++        }
++        self.session.record(frame_ms);
++        self.window.record(frame_ms);
++        if self.session.frames > WARMUP_FRAMES && frame_ms > HITCH_THRESHOLD_MS {
++            self.frame_hitch_events += 1;
++        }
++    }
++
++    pub(crate) fn update_peaks(&mut self, ram_mb: Option<u64>, vram_mb: Option<u64>) {
++        if let Some(ram) = ram_mb {
++            self.peak_ram_mb = self.peak_ram_mb.max(ram);
++        }
++        if let Some(vram) = vram_mb {
++            self.peak_vram_mb = self.peak_vram_mb.max(vram);
++        }
++    }
++
++    #[cfg(test)]
++    pub(crate) fn window_ready(&self) -> bool {
++        self.window.frames > 0 && self.window.total_ms >= f64::from(SAMPLE_INTERVAL_SECS) * 1000.0
++    }
++
++    #[cfg(test)]
++    pub(crate) fn take_window_if_ready(&mut self, context: WindowContext) -> Option<PerfSample> {
++        self.window_ready().then(|| self.take_window(context)).flatten()
++    }
++
++    pub(crate) fn take_window(&mut self, context: WindowContext) -> Option<PerfSample> {
++        if self.window.frames == 0 {
++            return None;
++        }
++        self.update_peaks(context.ram_mb, context.vram_mb);
++        let interval_s = (self.window.total_ms / 1000.0).max(1e-6);
++        let p99_ms = self.window.p99_ms();
++        let utc = if context.utc.is_empty() { clock::now().iso() } else { context.utc };
++        let sample = PerfSample {
++            schema_version: SCHEMA_VERSION,
++            utc,
++            avg_fps: round1(self.window.frames as f64 / interval_s),
++            min_fps: fps_from_ms(self.window.max_ms),
++            frame_time_avg_ms: round2(self.window.total_ms / self.window.frames as f64),
++            frame_time_max_ms: round2(f64::from(self.window.max_ms)),
++            fps_1pct_low: fps_from_ms(p99_ms),
++            frame_time_p99_ms: round2(f64::from(p99_ms)),
++            hitches_50: self.window.hitches_50,
++            hitches_250: self.window.hitches_250,
++            hitches_1000: self.window.hitches_1000,
++            memory_static_mb: context.memory_static_mb,
++            ram_mb: context.ram_mb,
++            vram_mb: context.vram_mb,
++            peak_ram_mb: self.peak_ram_mb,
++            peak_vram_mb: self.peak_vram_mb,
++            cell: context.cell,
++            ping_ms: context.ping_ms,
++        };
++        self.window.reset();
++        Some(sample)
++    }
++
++    pub(crate) fn frames_tracked(&self) -> u64 {
++        self.session.frames
++    }
++
++    pub(crate) fn summary(&self, session_seconds: f64, ping_ms: Option<PingSummary>) -> Summary {
++        let (avg_fps, fps_1pct_low, min_fps, frame_time_p99_ms, frame_time_worst_ms) = if self.session.frames == 0 {
++            (0.0, 0.0, 0.0, 0.0, 0.0)
++        } else {
++            let total_s = (self.session.total_ms / 1000.0).max(1e-6);
++            let p99_ms = self.session.p99_ms();
++            (
++                round1(self.session.frames as f64 / total_s),
++                fps_from_ms(p99_ms),
++                fps_from_ms(self.session.max_ms),
++                round2(f64::from(p99_ms)),
++                round2(f64::from(self.session.max_ms)),
++            )
++        };
++        Summary {
++            schema_version: SCHEMA_VERSION,
++            session_seconds: round1(session_seconds.max(0.0)),
++            avg_fps,
++            fps_1pct_low,
++            min_fps,
++            frame_time_p99_ms,
++            frame_time_worst_ms,
++            hitches_50: self.session.hitches_50,
++            hitches_250: self.session.hitches_250,
++            hitches_1000: self.session.hitches_1000,
++            frame_hitch_events: self.frame_hitch_events,
++            peak_ram_mb: self.peak_ram_mb,
++            peak_vram_mb: self.peak_vram_mb,
++            ping_ms,
++        }
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++struct MemoryThresholds {
++    ram_mb: u64,
++    vram_mb: u64,
++    cooldown: Duration,
++}
++
++impl Default for MemoryThresholds {
++    fn default() -> Self {
++        Self {
++            ram_mb: MEMORY_WARN_RAM_MB,
++            vram_mb: MEMORY_WARN_VRAM_MB,
++            cooldown: Duration::from_secs(MEMORY_ALERT_COOLDOWN_SECS),
++        }
++    }
++}
++
++#[derive(Debug)]
++struct MemoryAlerts {
++    thresholds: MemoryThresholds,
++    last_ram: Option<Instant>,
++    last_vram: Option<Instant>,
++}
++
++fn check_limit(
++    label: &str,
++    limit: u64,
++    value: Option<u64>,
++    last: &mut Option<Instant>,
++    now: Instant,
++    cooldown: Duration,
++) -> Option<String> {
++    let used = value.filter(|&mb| limit > 0 && mb >= limit)?;
++    if last.is_some_and(|prev| now.saturating_duration_since(prev) < cooldown) {
++        return None;
++    }
++    *last = Some(now);
++    Some(format!("memory high: {label} {used} MB >= {limit} MB threshold"))
++}
++
++impl MemoryAlerts {
++    fn new(thresholds: MemoryThresholds) -> Self {
++        Self { thresholds, last_ram: None, last_vram: None }
++    }
++
++    fn check(&mut self, now: Instant, ram_mb: Option<u64>, vram_mb: Option<u64>) -> Vec<String> {
++        let mut warnings = Vec::new();
++        let cooldown = self.thresholds.cooldown;
++        if let Some(msg) = check_limit("RAM", self.thresholds.ram_mb, ram_mb, &mut self.last_ram, now, cooldown) {
++            warnings.push(msg);
++        }
++        if let Some(msg) = check_limit("VRAM", self.thresholds.vram_mb, vram_mb, &mut self.last_vram, now, cooldown) {
++            warnings.push(msg);
++        }
++        warnings
++    }
++}
++
++pub(crate) fn write_summary(folders: &Folders, enabled: bool, summary: &Summary) -> io::Result<Option<PathBuf>> {
++    if !enabled {
++        return Ok(None);
++    }
++    let path = folders.logs.join("performance_summary.json");
++    files::write_json(&path, summary)?;
++    Ok(Some(path))
++}
++
++pub(crate) struct PerformanceWriter {
++    sender: Mutex<Option<SyncSender<PerfSample>>>,
++    worker: Mutex<Option<JoinHandle<()>>>,
++}
++
++impl PerformanceWriter {
++    pub(crate) fn start(folders: &Folders, enabled: bool) -> Option<Self> {
++        if !enabled {
++            return None;
++        }
++        let path = folders.logs.join("performance.jsonl");
++        let (sender, samples) = mpsc::sync_channel(CHANNEL_CAPACITY);
++        let worker = thread::Builder::new().name("performance-log".into()).spawn(move || {
++            if let Err(error) = write_loop(&path, &samples, MemoryThresholds::default()) {
++                warn!("performance log writer stopped: {error}");
++            }
++        });
++        match worker {
++            Ok(worker) => Some(Self { sender: Mutex::new(Some(sender)), worker: Mutex::new(Some(worker)) }),
++            Err(error) => {
++                warn!("performance log writer could not start: {error}");
++                None
++            }
++        }
++    }
++
++    pub(crate) fn record(&self, sample: PerfSample) {
++        let guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
++        let Some(sender) = guard.as_ref() else {
++            return;
++        };
++        match sender.try_send(sample) {
++            Ok(()) => {}
++            Err(TrySendError::Full(_)) => warn!("performance log queue full; dropped sample"),
++            Err(TrySendError::Disconnected(_)) => warn!("performance log writer stopped"),
++        }
++    }
++}
++
++impl Drop for PerformanceWriter {
++    fn drop(&mut self) {
++        if let Ok(sender) = self.sender.get_mut() {
++            drop(sender.take());
++        }
++        if let Ok(worker) = self.worker.get_mut()
++            && let Some(worker) = worker.take()
++            && worker.join().is_err()
++        {
++            warn!("performance log writer thread panicked");
++        }
++    }
++}
++
++fn write_loop(path: &Path, samples: &Receiver<PerfSample>, thresholds: MemoryThresholds) -> io::Result<()> {
++    if let Some(parent) = path.parent() {
++        fs::create_dir_all(parent)?;
++    }
++    let file = OpenOptions::new().create(true).append(true).open(path)?;
++    let mut out = BufWriter::new(file);
++    let mut alerts = MemoryAlerts::new(thresholds);
++    while let Ok(sample) = samples.recv() {
++        let line = serde_json::to_string(&sample)?;
++        writeln!(out, "{line}")?;
++        out.flush()?;
++        for message in alerts.check(Instant::now(), sample.ram_mb, sample.vram_mb) {
++            warn!("{message}");
++        }
++    }
++    out.flush()
++}
++
++#[cfg(test)]
++mod tests {
++    use std::time::{Duration, Instant};
++
++    use serde_json::Value;
++
++    use super::*;
++    use crate::files::{self, Folders};
++
++    #[test]
++    fn synthetic_frames_produce_expected_one_percent_low_and_hitch_buckets() {
++        let mut tracker = PerformanceTracker::new();
++        tracker.record_frame(75.0);
++        for _ in 0..96 {
++            tracker.record_frame(10.0);
++        }
++        tracker.record_frame(60.0);
++        tracker.record_frame(300.0);
++        tracker.record_frame(1200.0);
++
++        let sample = tracker
++            .take_window(WindowContext {
++                utc: "2026-12-31T00:00:05Z".to_owned(),
++                memory_static_mb: Some(1024),
++                ram_mb: Some(2048),
++                vram_mb: Some(3072),
++                cell: "synthetic_cell".to_owned(),
++                ping_ms: Some(24),
++            })
++            .unwrap();
++        assert_eq!((sample.schema_version, sample.hitches_50, sample.hitches_250, sample.hitches_1000), (1, 4, 2, 1));
++        assert_eq!((sample.frame_time_p99_ms, sample.fps_1pct_low), (1200.0, 0.8));
++        assert_eq!((sample.peak_ram_mb, sample.peak_vram_mb), (2048, 3072));
++
++        let ping = PingSummary { latest_ms: Some(24), avg_ms: Some(22.5), max_ms: Some(30), failures: 1 };
++        let summary = tracker.summary(12.5, Some(ping));
++        assert_eq!((summary.hitches_50, summary.hitches_250, summary.hitches_1000), (4, 2, 1));
++        assert_eq!(summary.frame_hitch_events, 3);
++        assert_eq!(summary.frame_time_worst_ms, 1200.0);
++    }
++
++    #[test]
++    fn synthetic_window_rolls_over_at_five_seconds_and_resets_interval() {
++        let mut tracker = PerformanceTracker::new();
++        for _ in 0..249 {
++            tracker.record_frame(20.0);
++        }
++        assert!(!tracker.window_ready());
++        assert!(tracker.take_window_if_ready(WindowContext::default()).is_none());
++
++        tracker.record_frame(20.0);
++        let first = tracker
++            .take_window_if_ready(WindowContext {
++                utc: "2026-12-31T00:00:05Z".to_owned(),
++                ..WindowContext::default()
++            })
++            .unwrap();
++        assert_eq!((first.avg_fps, first.frame_time_avg_ms, first.frame_time_p99_ms), (50.0, 20.0, 20.5));
++        assert!(!tracker.window_ready());
++
++        tracker.record_frame(100.0);
++        let second = tracker
++            .take_window(WindowContext { utc: "2026-12-31T00:00:10Z".to_owned(), ..WindowContext::default() })
++            .unwrap();
++        assert_eq!((second.hitches_50, second.frame_time_max_ms, tracker.frames_tracked()), (1, 100.0, 251));
++    }
++
++    #[test]
++    fn synthetic_memory_alerts_respect_per_kind_cooldown() {
++        let mut alerts = MemoryAlerts::new(MemoryThresholds {
++            ram_mb: 8192,
++            vram_mb: 6144,
++            cooldown: Duration::from_secs(60),
++        });
++        let start = Instant::now();
++        assert!(alerts.check(start, Some(4096), Some(4096)).is_empty());
++        assert_eq!(alerts.check(start, Some(9000), Some(4096)).len(), 1);
++        assert!(alerts.check(start + Duration::from_secs(30), Some(9500), Some(4096)).is_empty());
++        assert_eq!(alerts.check(start + Duration::from_secs(30), Some(9500), Some(7000)).len(), 1);
++        assert_eq!(alerts.check(start + Duration::from_secs(61), Some(9500), Some(7000)).len(), 1);
++        assert_eq!(alerts.check(start + Duration::from_secs(91), Some(9500), Some(7000)).len(), 1);
++    }
++
++    #[test]
++    fn synthetic_writer_appends_jsonl_and_writes_summary() {
++        let root = std::env::temp_dir().join(format!("synthetic_perf_{}", files::unique()));
++        let folders = Folders::beside(&root.join("settings.json"));
++        assert!(PerformanceWriter::start(&folders, false).is_none());
++
++        let mut tracker = PerformanceTracker::new();
++        for _ in 0..10 {
++            tracker.record_frame(16.0);
++        }
++        let sample = tracker
++            .take_window(WindowContext {
++                utc: "2026-12-31T00:00:05Z".to_owned(),
++                ram_mb: Some(1500),
++                vram_mb: Some(2500),
++                cell: "synthetic_cell".to_owned(),
++                ..WindowContext::default()
++            })
++            .unwrap();
++
++        let writer = PerformanceWriter::start(&folders, true).unwrap();
++        writer.record(sample.clone());
++        writer.record(sample);
++        drop(writer);
++
++        let lines = std::fs::read_to_string(folders.logs.join("performance.jsonl")).unwrap();
++        let parsed: Vec<Value> = lines.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
++        assert_eq!(parsed.len(), 2);
++        assert_eq!(parsed[0]["schema_version"], 1);
++        assert_eq!(parsed[0]["cell"], "synthetic_cell");
++        assert_eq!(parsed[0]["peak_vram_mb"], 2500);
++
++        let summary = tracker.summary(5.0, None);
++        assert!(write_summary(&folders, false, &summary).unwrap().is_none());
++        let path = write_summary(&folders, true, &summary).unwrap().unwrap();
++        let doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
++        assert_eq!(doc["schema_version"], 1);
++        assert_eq!(doc["session_seconds"], 5.0);
++        assert_eq!(doc["peak_ram_mb"], 1500);
++        assert_eq!(doc["peak_vram_mb"], 2500);
++        assert!(doc["ping_ms"].is_null());
++
++        std::fs::remove_dir_all(&root).unwrap();
++    }
++}
+diff --git a/crates/watchdog/garden_diagnostics/src/telemetry/ring.rs b/crates/watchdog/garden_diagnostics/src/telemetry/ring.rs
+new file mode 100644
+index 000000000..4bfb55f7a
+--- /dev/null
++++ b/crates/watchdog/garden_diagnostics/src/telemetry/ring.rs
+@@ -0,0 +1,217 @@
++use std::collections::VecDeque;
++use std::io;
++use std::path::PathBuf;
++
++use serde::{Deserialize, Serialize};
++
++use crate::clock;
++use crate::files::{self, Folders};
++
++pub(crate) const CAPACITY: usize = 60;
++pub(crate) const SCHEMA_VERSION: u32 = 1;
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub(crate) struct Sample {
++    pub(crate) utc: String,
++    pub(crate) fps: f32,
++    pub(crate) frame_ms: f32,
++    pub(crate) vram_mb: Option<u64>,
++    pub(crate) ram_mb: Option<u64>,
++    pub(crate) position: Option<[f64; 3]>,
++    pub(crate) cell: String,
++    pub(crate) npc_count: Option<u32>,
++    pub(crate) ping_ms: Option<u32>,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub(crate) enum DumpKind {
++    Event,
++    Manual,
++    Freeze,
++}
++
++impl DumpKind {
++    pub(crate) fn prefix(self) -> &'static str {
++        match self {
++            Self::Event | Self::Manual => "dump",
++            Self::Freeze => "freeze",
++        }
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub(crate) struct RingDump {
++    pub(crate) schema_version: u32,
++    pub(crate) kind: DumpKind,
++    pub(crate) utc: String,
++    pub(crate) entries: Vec<Sample>,
++}
++
++impl RingDump {
++    pub(crate) fn new(kind: DumpKind, utc: String, entries: Vec<Sample>) -> Self {
++        Self { schema_version: SCHEMA_VERSION, kind, utc, entries }
++    }
++}
++
++#[derive(Debug, Clone)]
++pub(crate) struct Ring {
++    capacity: usize,
++    entries: VecDeque<Sample>,
++}
++
++impl Default for Ring {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl Ring {
++    pub(crate) fn new() -> Self {
++        Self::with_capacity(CAPACITY)
++    }
++
++    pub(crate) fn with_capacity(capacity: usize) -> Self {
++        let capacity = capacity.max(1);
++        Self { capacity, entries: VecDeque::with_capacity(capacity) }
++    }
++
++    pub(crate) fn push(&mut self, mut sample: Sample) {
++        if sample.utc.is_empty() {
++            sample.utc = clock::now().iso();
++        }
++        if self.entries.len() == self.capacity {
++            self.entries.pop_front();
++        }
++        self.entries.push_back(sample);
++    }
++
++    #[cfg(test)]
++    pub(crate) fn entries(&self) -> Vec<&Sample> {
++        self.entries.iter().collect()
++    }
++
++    pub(crate) fn snapshot(&self) -> Vec<Sample> {
++        self.entries.iter().cloned().collect()
++    }
++
++    #[cfg(test)]
++    pub(crate) fn len(&self) -> usize {
++        self.entries.len()
++    }
++
++    #[cfg(test)]
++    pub(crate) fn is_empty(&self) -> bool {
++        self.entries.is_empty()
++    }
++
++    #[cfg(test)]
++    pub(crate) fn clear(&mut self) {
++        self.entries.clear();
++    }
++}
++
++fn dump_filename(kind: DumpKind, seq: u32, compact_stamp: &str) -> String {
++    let hhmmss = compact_stamp.split_once('-').map_or(compact_stamp, |(_, time)| time);
++    format!("{}_{seq:04}_{hhmmss}.json", kind.prefix())
++}
++
++pub(crate) fn write_dump(
++    folders: &Folders,
++    enabled: bool,
++    kind: DumpKind,
++    seq: u32,
++    entries: &[Sample],
++) -> io::Result<Option<PathBuf>> {
++    if !enabled {
++        return Ok(None);
++    }
++    let stamp = clock::now();
++    let path = folders.logs.join("ring_dumps").join(dump_filename(kind, seq, &stamp.compact()));
++    let dump = RingDump::new(kind, stamp.iso(), entries.to_vec());
++    files::write_json(&path, &dump)?;
++    Ok(Some(path))
++}
++
++#[cfg(test)]
++mod tests {
++    use serde_json::Value;
++
++    use super::{CAPACITY, DumpKind, Ring, Sample, dump_filename, write_dump};
++    use crate::files::{self, Folders};
++
++    fn synthetic_sample(second: u32) -> Sample {
++        let minute = second / 60;
++        let rem = second % 60;
++        Sample {
++            utc: format!("2026-12-31T00:{minute:02}:{rem:02}Z"),
++            fps: 60.0 - (second % 10) as f32,
++            frame_ms: 16.5 + (second % 5) as f32,
++            vram_mb: Some(2048 + u64::from(second)),
++            ram_mb: Some(4096 + u64::from(second)),
++            position: Some([f64::from(second), 1.5, -2.5]),
++            cell: format!("synthetic_cell_{second}"),
++            npc_count: Some(second % 7),
++            ping_ms: Some(15 + second % 20),
++        }
++    }
++
++    #[test]
++    fn synthetic_ring_wraps_at_sixty_in_chronological_order() {
++        let mut ring = Ring::new();
++        assert!(ring.is_empty());
++        for second in 0..75_u32 {
++            ring.push(synthetic_sample(second));
++        }
++        assert_eq!(ring.len(), CAPACITY);
++        assert!(!ring.is_empty());
++        let entries = ring.entries();
++        assert_eq!(entries.len(), CAPACITY);
++        assert_eq!(entries[0].cell, "synthetic_cell_15");
++        assert_eq!(entries[CAPACITY - 1].cell, "synthetic_cell_74");
++        for pair in entries.windows(2) {
++            assert!(pair[0].utc < pair[1].utc);
++        }
++    }
++
++    #[test]
++    fn synthetic_dump_kind_maps_to_filename_prefix() {
++        assert_eq!(dump_filename(DumpKind::Event, 1, "20261231-143105"), "dump_0001_143105.json");
++        assert_eq!(dump_filename(DumpKind::Manual, 12, "20261231-143105"), "dump_0012_143105.json");
++        assert_eq!(dump_filename(DumpKind::Freeze, 3, "20261231-143110"), "freeze_0003_143110.json");
++    }
++
++    #[test]
++    fn synthetic_dump_writes_schema_kind_and_camel_case_entries() {
++        let root = std::env::temp_dir().join(format!("synthetic_ring_{}", files::unique()));
++        let folders = Folders::beside(&root.join("settings.json"));
++        let mut ring = Ring::new();
++        ring.push(synthetic_sample(1));
++        ring.push(synthetic_sample(2));
++
++        let skipped = write_dump(&folders, false, DumpKind::Event, 1, &ring.snapshot()).unwrap();
++        assert!(skipped.is_none());
++        assert!(!folders.logs.exists());
++
++        let path = write_dump(&folders, true, DumpKind::Freeze, 7, &ring.snapshot()).unwrap().unwrap();
++        let name = path.file_name().unwrap().to_str().unwrap();
++        assert!(name.starts_with("freeze_0007_") && name.ends_with(".json"), "{name}");
++
++        let doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
++        assert_eq!(doc["schema_version"], 1);
++        assert_eq!(doc["kind"], "freeze");
++        assert!(doc["utc"].as_str().is_some_and(|utc| utc.ends_with('Z')));
++        let entries = doc["entries"].as_array().unwrap();
++        assert_eq!(entries.len(), 2);
++        assert!(entries[0].get("schema_version").is_none());
++        assert_eq!(entries[0]["frameMs"], 17.5);
++        assert_eq!(entries[0]["vramMb"], 2049);
++        assert_eq!(entries[0]["ramMb"], 4097);
++        assert_eq!(entries[0]["npcCount"], 1);
++        assert_eq!(entries[0]["pingMs"], 16);
++        assert_eq!(entries[1]["cell"], "synthetic_cell_2");
++
++        std::fs::remove_dir_all(&root).unwrap();
++    }
++}
+diff --git a/docs/code-notes/diagnostics.md b/docs/code-notes/diagnostics.md
+index 6787ad39e..d1fe0e210 100644
+--- a/docs/code-notes/diagnostics.md
++++ b/docs/code-notes/diagnostics.md
+@@ -228,3 +228,18 @@ The systems that send events and findings leave these gaps. None has been compil
+ - Animation event handler faults: `script-error`.
+ - A fade or hidden world held too long: `screen-stuck-black`.
+ - Sky and environment set up wrongly: `sky-missing` watches for an outdoor player with no sky. The rest checked settings of the old engine; `black-frame` and `shader-failed` watch what would be seen.
++
++## Local recording, dedup and snapshots
++
++- `session.rs:start` and `hub.rs:Hub`: start-time consent is read once via `Consent::load(&folders.consent)` before spawning the worker. `Hub::local_enabled` (`tier != Tier::Off`) gates retention pruning, `logs/mods.json`, `logs/state/last_known_state.json`, and saved snapshots. `Hub::telemetry_enabled` (`allows_telemetry()`) gates the 60 s telemetry ring and ring dumps, `logs/performance.jsonl` / `logs/performance_summary.json`, and the TCP latency probe. With `Tier::Off` (or no saved consent file), none of these new files are written. Consent changes mid-session take effect on the next run.
++- `logging/dedup.rs:Deduper`, `logging/writer.rs:write`, `logging/mod.rs:Journal`, `logging/layer.rs:Tap`: deduplication runs only in the `log-file` writer thread using `log-dedup.json` beside `settings.json` (overridden by `GARDEN_LOG_DEDUP`). The 400-line in-memory `Journal` ring keeps every line unchanged so crash and bug-report context stays complete. `writer::write` waits on `recv_timeout(1 s)` so expired windows emit their summaries when idle and on shutdown; any `ERROR` line forces an immediate `out.flush()`.
++- `logging/mod.rs:Journal::error_count`: a non-draining `AtomicU64` counter incremented whenever `record_error` accepts a new unique non-`garden_diagnostics` `ERROR`. `watchdog/engine.rs` keeps draining `take_errors()` alone, while the session worker (for `DumpKind::Event` ring dumps) and `screens/mod.rs:drive_snapshots` (for `Trigger::Event` snapshots) each track their own last seen count.
++- `retention.rs:prune`: runs once at `diagnostics` worker start when `local_enabled`, keeping the newest 5 `logs/snapshots/run-*` folders (each trimmed to 256 MB), capping `crashes/*.zip` at 256 MB, and keeping the newest 100 `logs/ring_dumps/*.json`.
++- `mods.rs:write`, `facts.rs:Facts`, `crash/record.rs:Record`: `logs/mods.json` is written once from the `diagnostics` worker after `facts.load_order` first populates when `local_enabled`, pairing plugin names with `plugins.txt` metadata from `garden_radicle::mods::plugin_list_path`. Both `Facts` and `Record` carry `schemaVersion` defaulting to 1.
++- `crash/state.rs:Marker`, `session.rs:start`, `crash/previous.rs:collect`: `logs/state/last_known_state.json` (with `last_known_state.prev.json` backup) is written on worker start, every 2 s (`STATE_TICKS`), immediately with `frozen: true` and any freeze ring dump path when `Watch::check` enters a stall, and on worker exit with `cleanExit: true` (kept `false` when `Session::exited(false)` ran or the thread is unwinding). `crash/previous.rs:collect` attaches an unclean `last_known_state.json` (redacted) to the next start's crash zip.
++- `telemetry/ring.rs:Ring`, `telemetry/mod.rs:sample_ring`, `session.rs:start`: `sample_ring` runs in `Last` on a 1 s real timer, publishing `last_input` and `npc_count` (`Query<(), With<Npc>>`) to `Hub` and pushing a `ring::Sample` when `telemetry_enabled` (fps, frame_ms, `hub.gpu.allocated_mb()`, cached `ram_mb` published by `Collector::sample` every 10 s, position, cell, npc_count, latency `ping_ms`). All `logs/ring_dumps/*.json` writes happen on the `diagnostics` worker on new runtime errors, playing frame hitches over 50 ms (5 s cooldown), manual F10 snapshots, and watchdog freezes.
++- `telemetry/performance.rs:PerformanceTracker`, `telemetry/mod.rs:track_performance`, `telemetry/mod.rs:flush_performance`: `track_performance` runs in `Last`, reusing `frame_rate::is_playing` and publishing live frame/fps/frame_ms to `Hub`. `flush_performance` runs on a 5 s real timer (`SAMPLE_INTERVAL_SECS`) and sends `PerfSample` to the `performance-log` thread (`logs/performance.jsonl`, with RAM/VRAM alert cooldowns). On worker shutdown when `telemetry_enabled`, `performance::write_summary` writes `logs/performance_summary.json` with `PingSummary` when latency samples exist. `memory_static_mb` is left `None`.
++- `telemetry/latency.rs:LatencyProbe`, `session.rs:start`: started in `session::start` when `telemetry_enabled` using `network.json` beside `settings.json` and `GARDEN_LATENCY_TARGETS`; does not start when no targets are configured, appends rounds to `logs/network.jsonl`, supplies `ping_ms` to ring, performance, state and snapshots, and stops in `Session::drop`.
++- `input.rs:InputRing`, `input.rs:record`, `lib.rs:DiagnosticsPlugin`: registered in `Update`, which runs after `PreUpdate`'s `DiagnosticsInput` so modal diagnostics screens clear keys before `record` runs and typed text is never recorded.
++- `screens/snapshot.rs`, `screens/mod.rs:ScreensPlugin`, `screens/mod.rs:drive_snapshots`: registers `SnapshotKey` (F10 or `GARDEN_SNAPSHOT_KEY`), `ManualRequest`, and `snapshot::key` in `Update`; when `local_enabled`, starts `snapshot::Writer` (`MAX_EDGE` 2560, `JPEG_QUALITY` 85) writing into `logs/snapshots/run-<stamp>-<pid>/`. `drive_snapshots` runs in `Last`, feeds `Schedule::observe_frame` during play (`frame_rate::is_playing`), and captures manual (PNG + `DumpKind::Manual`), event (new runtime error or playing hitch > 50 ms), and auto snapshots, falling back to `capture_headless` when no `PrimaryWindow` exists. Snapshot `Context` includes `recent_input` and latest `network` ping; `audio` and `assets` are left `None`.
++- Not done: mid-session consent hot-reloading for the new artefacts, `memory_static_mb`, snapshot `audio`/`assets` context, and compiling/running the test suite (parse-checked only on this machine).

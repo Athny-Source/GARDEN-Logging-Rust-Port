@@ -2,6 +2,10 @@
 
 A self-contained prompt and improvement spec for porting the strongest parts of the Godot **Flight Recorder & Logging System** ([Athny-Source/GARDEN-Flight-Recorder-Logging-System](https://github.com/Athny-Source/GARDEN-Flight-Recorder-Logging-System)) into **GardenBevy** (`G-A-R-D-E-N/GardenRustTech`, Rust + Bevy 0.20.1), where diagnostics already live in `crates/watchdog/garden_diagnostics` and `crates/runtime/garden_debug`.
 
+## Port status
+
+All nine items are implemented in this repo against GardenRustTech `main` (`b4b1d9aa8`), written and parse-checked only (not built), and no branch or PR was made on the Garden repository: see [PORT-STATUS.md](PORT-STATUS.md) for the per-item table, decisions and manual test checklist, `rust/` for the files at their repository paths, and `garden-diagnostics-port.patch` to apply them to a GardenRustTech checkout.
+
 ## How to use
 
 1. Give `PROMPT.md` (plus `IMPROVEMENTS.md`) to the chat that will write the Rust.
